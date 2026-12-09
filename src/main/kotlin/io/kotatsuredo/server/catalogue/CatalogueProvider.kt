@@ -21,9 +21,25 @@ data class CatalogueRecord(
 	val relations: List<CatalogueRelation> = emptyList(),
 	/** Raw genre labels as the catalogue writes them; the server maps them onto its vocabulary. */
 	val genres: List<String> = emptyList(),
+	/** Cross-title recommendations reported by the catalogue (e.g. MangaUpdates user/category recs). */
+	val recommendations: List<CatalogueRecommendation> = emptyList(),
 )
 
 data class CatalogueRelation(val type: String, val targetTitle: String?, val targetId: String?)
+
+data class CatalogueRecommendation(
+	val targetProvider: String,
+	val targetExternalId: String,
+	val targetTitle: String?,
+	/** [KIND_USER] for reader-curated recommendations, [KIND_CATEGORY] for tag-overlap ones. */
+	val kind: String,
+	val weight: Int,
+) {
+	companion object {
+		const val KIND_USER = "user"
+		const val KIND_CATEGORY = "category"
+	}
+}
 
 /**
  * A source of manga metadata.

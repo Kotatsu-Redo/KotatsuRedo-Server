@@ -176,6 +176,10 @@ class CatalogueLookup(
 			nsfw = records.any { it.nsfw },
 			relations = records.flatMap { it.relations }.distinct(),
 			genres = records.flatMap { it.genres }.distinct(),
+			recommendations = records.flatMap { it.recommendations }
+				.groupBy { Triple(it.targetProvider, it.targetExternalId, it.kind) }
+				.values
+				.map { group -> group.maxBy { it.weight } },
 		)
 	}
 

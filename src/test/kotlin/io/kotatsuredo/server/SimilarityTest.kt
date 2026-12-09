@@ -1,5 +1,6 @@
 package io.kotatsuredo.server
 
+import io.kotatsuredo.server.catalogue.CatalogueRecommendation
 import io.kotatsuredo.server.identity.DeviceIdentifiers
 import io.kotatsuredo.server.identity.DevicePepper
 import io.kotatsuredo.server.identity.HelloOutcome
@@ -35,8 +36,8 @@ class SimilarityTest {
 		PostgresTestBase.requireDatabase()
 		sql(
 			"TRUNCATE work, work_title, work_genre, work_genre_observation, work_alias, " +
-				"work_alias_observation, work_coread, rating, work_rating_agg, app_user, user_active_day, " +
-				"app_device CASCADE",
+				"work_alias_observation, work_coread, work_catalogue_recommendation, work_external_id, " +
+				"rating, work_rating_agg, app_user, user_active_day, app_device CASCADE",
 		)
 		sql("UPDATE rating_global_shard SET count = 0, value_sum = 0")
 	}
@@ -637,5 +638,57 @@ class SimilarityTest {
 		repository.refreshCoReading()
 
 		assertEquals(listOf(Triple(first, second, 10)), coReadPairs())
+	}
+
+	// -- catalogue recommendations -----------------------------------------------------------------
+
+	@Test
+	fun `mangaupdates recommendations surface cross-genre works and rank user recs above category recs`() {
+		val seed = work("Seed", genres = listOf("Action", "Fantasy"))
+		val userPick = work("User Pick", genres = listOf("Mystery", "Drama"))
+		val categoryPick = work("Category Pick", genres = listOf("Mystery", "Drama"))
+		val adultPick = repository.createWork("Adult Pick", 2020, "manga", nsfw = true)
+
+		sql(
+			"""
+			INSERT INTO work_external_id (provider, external_id, work_id) VALUES
+				('mangaupdates', '100', $seed),
+				('mangaupdates', '200', $userPick),
+				('mangaupdates', '300', $categoryPick),
+				('mangaupdates', '400', $adultPick)
+			""".trimIndent(),
+		)
+		repository.applyCatalogueRecommendations(
+			seed,
+			listOf(
+				CatalogueRecommendation("mangaupdates", "200", "User Pick", CatalogueRecommendation.KIND_USER, 12),
+				CatalogueRecommendation("mangaupdates", "300", "Category Pick", CatalogueRecommendation.KIND_CATEGORY, 25000),
+				CatalogueRecommendation("mangaupdates", "400", "Adult Pick", CatalogueRecommendation.KIND_USER, 20),
+			),
+		)
+
+		val similar = repository.similarTo(seed)
+		assertEquals(listOf("User Pick", "Category Pick"), similar.map { it.title }, "nsfw pick must stay excluded and user rec must outrank category rec")
+	}
+
+	@Test
+	fun `reverse mangaupdates recommendation also connects two works once external ids exist`() {
+		val seed = work("Seed", genres = listOf("Action", "Fantasy"))
+		val recommender = work("Recommender", genres = listOf("Sci-Fi", "Drama"))
+
+		sql(
+			"""
+			INSERT INTO work_external_id (provider, external_id, work_id) VALUES
+				('mangaupdates', '501', $seed),
+				('mangaupdates', '502', $recommender)
+			""".trimIndent(),
+		)
+		repository.applyCatalogueRecommendations(
+			recommender,
+			listOf(CatalogueRecommendation("mangaupdates", "501", "Seed", CatalogueRecommendation.KIND_USER, 8)),
+		)
+
+		val similar = repository.similarTo(seed)
+		assertEquals(listOf("Recommender"), similar.map { it.title })
 	}
 }

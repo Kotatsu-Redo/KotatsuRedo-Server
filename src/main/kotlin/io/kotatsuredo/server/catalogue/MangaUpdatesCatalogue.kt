@@ -93,6 +93,14 @@ class MangaUpdatesCatalogue(
 			)
 		}
 
+		val recommendations = (
+			parseRecommendations(record["recommendations"]?.jsonArray, seriesId, CatalogueRecommendation.KIND_USER) +
+				parseRecommendations(record["category_recommendations"]?.jsonArray, seriesId, CatalogueRecommendation.KIND_CATEGORY)
+			)
+			.groupBy { Triple(it.targetProvider, it.targetExternalId, it.kind) }
+			.values
+			.map { group -> group.maxBy { it.weight } }
+
 		return CatalogueRecord(
 			provider = PROVIDER,
 			externalId = seriesId,
@@ -113,6 +121,30 @@ class MangaUpdatesCatalogue(
 			genres = record["genres"]?.jsonArray.orEmpty()
 				.mapNotNull { it.jsonObject.str("genre") }
 				.filterNot { it.equals(NON_ADULT_MATURE, ignoreCase = true) },
+			recommendations = recommendations,
+		)
+	}
+
+	private fun parseRecommendations(
+		entries: kotlinx.serialization.json.JsonArray?,
+		selfSeriesId: String,
+		kind: String,
+	): List<CatalogueRecommendation> = entries.orEmpty().mapNotNull { element ->
+		val obj = element.jsonObject
+		val rawId = obj["series_id"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+		if (rawId.isEmpty()) return@mapNotNull null
+		val targetId = canonicalMangaUpdatesId(rawId)
+		if (targetId == selfSeriesId) return@mapNotNull null
+		val weight = obj["weight"]?.jsonPrimitive?.intOrNull
+			?: obj["weight"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+			?: 1
+		if (weight <= 0) return@mapNotNull null
+		CatalogueRecommendation(
+			targetProvider = PROVIDER,
+			targetExternalId = targetId,
+			targetTitle = obj.str("series_name"),
+			kind = kind,
+			weight = weight,
 		)
 	}
 

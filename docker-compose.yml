@@ -3,6 +3,7 @@ services:
   postgres:
     image: postgres:16-alpine@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685
     restart: unless-stopped
+    shm_size: 256m
     environment:
       POSTGRES_DB: ${POSTGRES_DB}
       POSTGRES_USER: ${POSTGRES_USER}
@@ -74,6 +75,9 @@ services:
       RATE_WORK_MUTATION_NEW: ${RATE_WORK_MUTATION_NEW:-100}
       RATE_WORK_MUTATION_NORMAL: ${RATE_WORK_MUTATION_NORMAL:-300}
       RATE_WORK_MUTATION_ESTABLISHED: ${RATE_WORK_MUTATION_ESTABLISHED:-600}
+      # Duplicate-works sweep controls: bounded memory + crash guard, tunable without a rebuild.
+      DEDUPE_SWEEP_ENABLED: ${DEDUPE_SWEEP_ENABLED:-true}
+      DEDUPE_MAX_MERGES_PER_RUN: ${DEDUPE_MAX_MERGES_PER_RUN:-500}
       # The first-moderator bootstrap. Empty by default and empty is the same as unset, because
       # Config trims blanks - so an unclaimed panel needs these set, and a claimed one does not care.
       MOD_BOOTSTRAP_USERNAME: ${MOD_BOOTSTRAP_USERNAME:-}

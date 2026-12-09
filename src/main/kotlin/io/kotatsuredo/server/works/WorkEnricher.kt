@@ -62,15 +62,17 @@ class WorkEnricher(
 		val seeded: Int = 0,
 		/** Works described before catalogue genres were kept, reopened to collect them. */
 		val genreRechecks: Int = 0,
+		/** Works described before catalogue recommendations were kept, reopened to collect them. */
+		val recommendationRechecks: Int = 0,
 	)
 
 	suspend fun drainOnce(): Report {
 		if (catalogue == null) return Report(0, 0, 0, 0)
 		// The backfill is housekeeping. Whatever goes wrong with it must not stop new works being
 		// described, which is what happened when its query ran past the statement timeout.
-		val (seeded, genreRechecks) = runCatching { topUpBackfill() }
+		val (seeded, genreRechecks, recommendationRechecks) = runCatching { topUpBackfill() }
 			.onFailure { log.warn("Backfill top-up failed", it) }
-			.getOrDefault(0 to 0)
+			.getOrDefault(Triple(0, 0, 0))
 		var enriched = 0
 		var merged = 0
 		var unlisted = 0
@@ -158,7 +160,13 @@ class WorkEnricher(
 					// Read with genres kept, so the genre recheck has nothing to ask again.
 					repository.markGenresChecked(pending.workId)
 				}.onFailure { log.warn("Failed to store catalogue genres for work {}", pending.workId, it) }
-				if (outcome is CatalogueOutcome.Found && outcome.partial) {
+				runCatching {
+					if (record.recommendations.isNotEmpty()) {
+						repository.applyCatalogueRecommendations(pending.workId, record.recommendations)
+					}
+					repository.markRecommendationsChecked(pending.workId)
+				}.onFailure { log.warn("Failed to store catalogue recommendations for work {}", pending.workId, it) }
+				if (outcome.partial) {
 					repository.scheduleRecheck(pending.workId, PARTIAL_RETRY_SECONDS)
 				}
 			}
@@ -168,7 +176,7 @@ class WorkEnricher(
 					deferred++
 				}
 		}
-		return Report(enriched, merged, unlisted, deferred, partial, seeded, genreRechecks)
+		return Report(enriched, merged, unlisted, deferred, partial, seeded, genreRechecks, recommendationRechecks)
 	}
 
 	/**
@@ -190,19 +198,31 @@ class WorkEnricher(
 	 *
 	 * @return works queued for a first description, and works reopened for their genres
 	 */
-	private fun topUpBackfill(): Pair<Int, Int> {
-		if (!seedOldWorks) return 0 to 0
+	private fun topUpBackfill(): Triple<Int, Int, Int> {
+		if (!seedOldWorks) return Triple(0, 0, 0)
 		val due = repository.dueEnrichmentCount()
 		val limit = when {
 			due <= TOP_UP_BELOW -> TOP_UP_BATCH
 			due <= TRICKLE_BELOW -> BACKFILL_TRICKLE
-			else -> return 0 to 0
+			else -> return Triple(0, 0, 0)
 		}
-		val queued = repository.enqueueBackfill(limit)
+		// Reserve a small slice of a full top-up batch so top-read already-enriched works start
+		// collecting MangaUpdates recommendations immediately rather than waiting behind the entire
+		// first-time/genre backfill, while keeping busy-queue trickles focused on new works.
+		val recReserve = if (limit == TOP_UP_BATCH) REC_RECHECK_SLICE else 0
+		val primaryBudget = limit - recReserve
+		val queued = repository.enqueueBackfill(primaryBudget)
 		if (limit == TOP_UP_BATCH && queued > 0) log.info("Queued {} works that no catalogue has described yet", queued)
-		val reopened = if (queued < limit) repository.reopenForGenres(limit - queued) else 0
-		if (limit == TOP_UP_BATCH && reopened > 0) log.info("Reopened {} described works to collect their genres", reopened)
-		return queued to reopened
+		val reopenedGenres = if (queued < primaryBudget) repository.reopenForGenres(primaryBudget - queued) else 0
+		if (limit == TOP_UP_BATCH && reopenedGenres > 0) {
+			log.info("Reopened {} described works to collect their genres", reopenedGenres)
+		}
+		val remaining = limit - queued - reopenedGenres
+		val reopenedRecs = if (remaining > 0) repository.reopenForRecommendations(remaining) else 0
+		if (limit == TOP_UP_BATCH && reopenedRecs > 0) {
+			log.info("Reopened {} described works to collect their catalogue recommendations", reopenedRecs)
+		}
+		return Triple(queued, reopenedGenres, reopenedRecs)
 	}
 
 	private fun defer(pending: PendingEnrichment) {
@@ -225,7 +245,8 @@ class WorkEnricher(
 			if (report != null && report != Report(0, 0, 0, 0)) log.info("Enrichment: {}", report)
 			// A queue with something in it is drained back to back; an empty one waits.
 			val worked = report != null &&
-				report.enriched + report.merged + report.unlisted + report.seeded + report.genreRechecks > 0
+				report.enriched + report.merged + report.unlisted + report.seeded +
+				report.genreRechecks + report.recommendationRechecks > 0
 			delay(if (worked) IDLE_GAP else interval)
 		}
 	}
@@ -245,6 +266,8 @@ class WorkEnricher(
 		/** Top up only once the queue has drained, so the pace stays the enricher's own. */
 		const val TOP_UP_BELOW = 20
 		const val TOP_UP_BATCH = 200
+		/** Share of a full top-up batch reserved for top-read works missing catalogue recommendations. */
+		const val REC_RECHECK_SLICE = 20
 
 		/**
 		 * Backfill works added every sweep while the queue is busy: two of every [BATCH_SIZE] lookups,

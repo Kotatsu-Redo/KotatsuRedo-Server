@@ -200,6 +200,42 @@ class CatalogueTest {
 		)
 	}
 
+	@Test
+	fun `mangaupdates reads category and user recommendations from its series response`() {
+		val record = MangaUpdatesCatalogue(fetcherReturning()).parseSeries(fixture("mangaupdates-series"))
+
+		assertNotNull(record)
+		assertEquals(5, record.recommendations.size)
+		assertTrue(record.recommendations.all { it.targetProvider == "mangaupdates" && it.kind == "category" })
+		val first = record.recommendations.first { it.targetExternalId == "70862482655" }
+		assertEquals("Onikirimaru", first.targetTitle)
+		assertEquals(22181, first.weight)
+
+		// Also verify user recommendations, self-reference filtering, and non-positive weight filtering.
+		val synthetic = """
+			{
+			  "series_id": 1001,
+			  "title": "Seed Series",
+			  "recommendations": [
+			    {"series_name": "Human Pick", "series_id": 2002, "weight": 7},
+			    {"series_name": "Self Ref", "series_id": 1001, "weight": 9},
+			    {"series_name": "Zero Weight", "series_id": 3003, "weight": 0}
+			  ],
+			  "category_recommendations": [
+			    {"series_name": "Human Pick", "series_id": 2002, "weight": 18000},
+			    {"series_name": "Category Pick", "series_id": 4004, "weight": 15000}
+			  ]
+			}
+		""".trimIndent()
+		val parsed = MangaUpdatesCatalogue(fetcherReturning()).parseSeries(synthetic)
+		assertNotNull(parsed)
+		val byKey = parsed.recommendations.associateBy { it.targetExternalId to it.kind }
+		assertEquals(3, byKey.size, "self-ref and zero-weight entries must be dropped: $byKey")
+		assertEquals(7, byKey["2002" to "user"]?.weight)
+		assertEquals(18000, byKey["2002" to "category"]?.weight)
+		assertEquals(15000, byKey["4004" to "category"]?.weight)
+	}
+
 	// -- MangaDex --------------------------------------------------------------------------------
 
 	/**

@@ -1,10 +1,12 @@
 package io.kotatsuredo.server.works
 
+import io.kotatsuredo.server.catalogue.CatalogueRecommendation
 import io.kotatsuredo.server.comments.CommentState
 import io.kotatsuredo.server.db.withBackgroundLimits
 import java.sql.Connection
 import java.sql.Statement
 import java.sql.Types
+import java.time.Instant
 import java.time.LocalDate
 import kotlin.math.abs
 import kotlin.math.exp
@@ -135,7 +137,7 @@ data class WorkSource(
 	val coverUrl: String? = null,
 )
 
-class WorkRepository(internal val dataSource: DataSource) {
+class WorkRepository(internal val dataSource: DataSource) : DedupeRunGuard {
 
 	/**
 	 * Creates or updates a work identified by an external id, and returns its id.
@@ -1343,8 +1345,9 @@ class WorkRepository(internal val dataSource: DataSource) {
 		dataSource.connection.use { connection ->
 			val byGenre = genreCandidates(connection, workId, limit * SIMILAR_RESCORE_POOL)
 			val coRead = coReadersOf(connection, workId)
-			val coReadOnly = coRead.keys - byGenre.keys
-			val candidates = byGenre + candidateWorks(connection, workId, coReadOnly)
+			val catalogueRecs = catalogueRecommendationsOf(connection, workId)
+			val extraIds = (coRead.keys + catalogueRecs.keys) - byGenre.keys
+			val candidates = byGenre + candidateWorks(connection, workId, extraIds)
 			if (candidates.isEmpty()) {
 				return@use emptyList()
 			}
@@ -1370,6 +1373,7 @@ class WorkRepository(internal val dataSource: DataSource) {
 							genre = candidate.score,
 							bestGenre = bestGenre,
 							coReadCosine = cosine,
+							catalogueRec = catalogueRecs[candidate.workId] ?: 0.0,
 							bayesian = bayesian[candidate.workId],
 							globalMean = globalMean,
 							readers = theirReaders,
@@ -1522,6 +1526,102 @@ class WorkRepository(internal val dataSource: DataSource) {
 				result
 			}
 		}
+
+	/**
+	 * Cross-title recommendations from external catalogues (e.g. MangaUpdates user and category
+	 * recommendations), resolved to active works via `work_external_id`. Returns a normalized
+	 * strength in `(0.0, 1.0]` per candidate work id, strongest first.
+	 */
+	private fun catalogueRecommendationsOf(connection: Connection, workId: Long): Map<Long, Double> = runCatching {
+		val scores = HashMap<Long, Double>()
+		connection.prepareStatement(
+			"""
+			SELECT e.work_id, r.kind, r.weight, TRUE AS outgoing
+			FROM work_catalogue_recommendation r
+			JOIN work_external_id e
+			  ON e.provider = r.target_provider AND e.external_id = r.target_external_id
+			JOIN work w ON w.id = e.work_id AND w.merged_into IS NULL
+			WHERE r.work_id = ? AND e.work_id <> ?
+			UNION ALL
+			SELECT r.work_id, r.kind, r.weight, FALSE AS outgoing
+			FROM work_external_id own
+			JOIN work_catalogue_recommendation r
+			  ON r.target_provider = own.provider AND r.target_external_id = own.external_id
+			JOIN work w ON w.id = r.work_id AND w.merged_into IS NULL
+			WHERE own.work_id = ? AND r.work_id <> ?
+			""".trimIndent(),
+		).use { statement ->
+			statement.setLong(1, workId)
+			statement.setLong(2, workId)
+			statement.setLong(3, workId)
+			statement.setLong(4, workId)
+			statement.executeQuery().use { rows ->
+				while (rows.next()) {
+					val targetId = rows.getLong(1)
+					val kind = rows.getString(2)
+					val weight = rows.getInt(3)
+					val outgoing = rows.getBoolean(4)
+					val strength = catalogueRecommendationStrength(kind, weight, outgoing)
+					if (strength > (scores[targetId] ?: 0.0)) scores[targetId] = strength
+				}
+			}
+		}
+		scores.entries
+			.sortedWith(compareByDescending<Map.Entry<Long, Double>> { it.value }.thenBy { it.key })
+			.take(CATALOGUE_REC_NEIGHBOURS)
+			.associateTo(LinkedHashMap()) { it.key to it.value }
+	}.getOrElse { error ->
+		log.warn("Could not look up catalogue recommendations for work {}; answering without them", workId, error)
+		emptyMap()
+	}
+
+	/**
+	 * Stores cross-title recommendations reported by external catalogues for [workId].
+	 * Replaces any older recommendations from the same target provider(s) so removed entries do not
+	 * linger forever while keeping recommendations from other providers intact.
+	 */
+	fun applyCatalogueRecommendations(workId: Long, recommendations: Collection<CatalogueRecommendation>) {
+		val clean = recommendations.filter { it.targetExternalId.isNotBlank() && it.weight > 0 }
+		if (clean.isEmpty()) return
+		dataSource.connection.use { connection ->
+			connection.autoCommit = false
+			try {
+				val providers = clean.map { it.targetProvider }.distinct()
+				connection.prepareStatement(
+					"DELETE FROM work_catalogue_recommendation WHERE work_id = ? AND target_provider = ANY(?)",
+				).use { statement ->
+					statement.setLong(1, workId)
+					statement.setArray(2, connection.createArrayOf("text", providers.toTypedArray()))
+					statement.executeUpdate()
+				}
+				connection.prepareStatement(
+					"""
+					INSERT INTO work_catalogue_recommendation (work_id, target_provider, target_external_id, kind, weight)
+					VALUES (?, ?, ?, ?, ?)
+					ON CONFLICT (work_id, target_provider, target_external_id, kind) DO UPDATE
+					SET weight = GREATEST(work_catalogue_recommendation.weight, EXCLUDED.weight),
+					    updated_at = now()
+					""".trimIndent(),
+				).use { statement ->
+					clean.forEach { rec ->
+						statement.setLong(1, workId)
+						statement.setString(2, rec.targetProvider)
+						statement.setString(3, rec.targetExternalId)
+						statement.setString(4, rec.kind)
+						statement.setInt(5, rec.weight)
+						statement.addBatch()
+					}
+					statement.executeBatch()
+				}
+				connection.commit()
+			} catch (e: Exception) {
+				connection.rollback()
+				throw e
+			} finally {
+				connection.autoCommit = true
+			}
+		}
+	}
 
 	/** Distinct unsanctioned accounts that have opened each work - its readership, as a count. */
 	private fun readersOf(connection: Connection, ids: Collection<Long>): Map<Long, Int> =
@@ -2237,7 +2337,7 @@ class WorkRepository(internal val dataSource: DataSource) {
 		}
 
 	/** The formula documented on [similarTo]. */
-	private fun similarityScore(
+	internal fun similarityScore(
 		genre: Double,
 		bestGenre: Double,
 		coReadCosine: Double,
@@ -2247,27 +2347,19 @@ class WorkRepository(internal val dataSource: DataSource) {
 		year: Int?,
 		ownYear: Int?,
 		passers: Int = 0,
-	): Double {
-		val base = genre + CO_READ_WEIGHT * bestGenre * coReadCosine
-		val quality = if (bayesian != null && globalMean != null) {
-			1.0 + QUALITY_WEIGHT * ((bayesian - globalMean) / RATING_HALF_SPAN).coerceIn(-1.0, 1.0)
-		} else {
-			1.0
-		}
-		val readership = 1.0 + READERSHIP_WEIGHT *
-			(ln(1.0 + readers) / ln(1.0 + READERSHIP_SATURATION)).coerceAtMost(1.0)
-		val era = if (year != null && ownYear != null) {
-			YEAR_FLOOR + (1.0 - YEAR_FLOOR) * exp(-abs(year - ownYear) / YEAR_SCALE)
-		} else {
-			1.0
-		}
-		val passed = if (passers >= PassRule.MIN_ACCOUNTS) {
-			1.0 - PassRule.WEIGHT * passers / (passers + readers).toDouble()
-		} else {
-			1.0
-		}
-		return base * quality * readership * era * passed
-	}
+		catalogueRec: Double = 0.0,
+	): Double = computeSimilarityScore(
+		genre = genre,
+		bestGenre = bestGenre,
+		coReadCosine = coReadCosine,
+		catalogueRec = catalogueRec,
+		bayesian = bayesian,
+		globalMean = globalMean,
+		readers = readers,
+		year = year,
+		ownYear = ownYear,
+		passers = passers,
+	)
 
 	/** A work still its own, never queued, never described by any catalogue, and one they cover. */
 	private val backfillCandidate = """
@@ -2348,6 +2440,45 @@ class WorkRepository(internal val dataSource: DataSource) {
 		dataSource.connection.use { connection ->
 			connection.prepareStatement(
 				"UPDATE work_enrichment SET genres_rechecked_at = now() WHERE work_id = ? AND genres_rechecked_at IS NULL",
+			).use { statement ->
+				statement.setLong(1, workId)
+				statement.executeUpdate()
+			}
+		}
+	}
+
+	/**
+	 * Reopens works described before MangaUpdates recommendations were stored, most-read first, so
+	 * existing works gradually collect cross-title recommendations without bursting upstream APIs.
+	 */
+	fun reopenForRecommendations(limit: Int): Int = dataSource.connection.use { connection ->
+		connection.prepareStatement(
+			"""
+			UPDATE work_enrichment SET done_at = NULL, attempts = 0, next_attempt_at = now(),
+				recs_rechecked_at = now()
+			WHERE work_id IN (
+				SELECT e.work_id
+				FROM work_enrichment e
+				JOIN work w ON w.id = e.work_id AND w.merged_into IS NULL
+				WHERE e.done_at IS NOT NULL AND e.recs_rechecked_at IS NULL
+				  AND lower(coalesce(w.content_type, '')) <> '${CatalogueCoverage.UNCATALOGUED_TYPE}'
+				  AND EXISTS (SELECT 1 FROM work_external_id x WHERE x.work_id = w.id)
+				  AND NOT EXISTS (SELECT 1 FROM work_catalogue_recommendation r WHERE r.work_id = w.id)
+				ORDER BY (SELECT count(*) FROM work_alias_observation o WHERE o.work_id = w.id) DESC, e.work_id
+				LIMIT ?
+			)
+			""".trimIndent(),
+		).use { statement ->
+			statement.setInt(1, limit)
+			statement.executeUpdate()
+		}
+	}
+
+	/** Records that this work's catalogue answer was read with recommendations kept. */
+	fun markRecommendationsChecked(workId: Long) {
+		dataSource.connection.use { connection ->
+			connection.prepareStatement(
+				"UPDATE work_enrichment SET recs_rechecked_at = now() WHERE work_id = ? AND recs_rechecked_at IS NULL",
 			).use { statement ->
 				statement.setLong(1, workId)
 				statement.executeUpdate()
@@ -2494,7 +2625,100 @@ class WorkRepository(internal val dataSource: DataSource) {
 
 	// -- duplicate sweep -------------------------------------------------------------------------
 
-	/** Every active work with what [DuplicateFinder] needs, in a handful of full scans. */
+	override fun latestDedupeRun(): DedupeRunRecord? = dataSource.connection.use { connection ->
+		connection.prepareStatement(
+			"SELECT id, started_at, status FROM dedupe_sweep_run ORDER BY id DESC LIMIT 1",
+		).use { statement ->
+			statement.executeQuery().use { rows ->
+				if (!rows.next()) return@use null
+				DedupeRunRecord(
+					id = rows.getLong(1),
+					startedAt = rows.getObject(2, java.time.OffsetDateTime::class.java).toInstant(),
+					status = rows.getString(3),
+				)
+			}
+		}
+	}
+
+	override fun beginDedupeRun(): Long? = dataSource.connection.use { connection ->
+		connection.autoCommit = false
+		try {
+			connection.prepareStatement("SELECT pg_advisory_xact_lock(?)").use { statement ->
+				statement.setLong(1, DEDUPE_RUN_LOCK)
+				statement.execute()
+			}
+			val unfinished = connection.prepareStatement(
+				"SELECT status FROM dedupe_sweep_run ORDER BY id DESC LIMIT 1",
+			).use { statement ->
+				statement.executeQuery().use { rows -> rows.next() && rows.getString(1) == "running" }
+			}
+			if (unfinished) {
+				connection.commit()
+				return@use null
+			}
+			val runId = connection.prepareStatement(
+				"INSERT INTO dedupe_sweep_run (status) VALUES ('running') RETURNING id",
+			).use { statement ->
+				statement.executeQuery().use { rows -> rows.next(); rows.getLong(1) }
+			}
+			connection.commit()
+			runId
+		} catch (e: Exception) {
+			connection.rollback()
+			throw e
+		} finally {
+			connection.autoCommit = true
+		}
+	}
+
+	override fun completeDedupeRun(runId: Long, report: WorkDeduplicator.Report) {
+		dataSource.connection.use { connection ->
+			connection.prepareStatement(
+				"""
+				UPDATE dedupe_sweep_run
+				SET finished_at = now(), status = 'completed',
+				    candidates = ?, planned = ?, merged = ?, undone = ?, reindexed_titles = ?
+				WHERE id = ?
+				""".trimIndent(),
+			).use { statement ->
+				statement.setInt(1, report.candidates)
+				statement.setInt(2, report.planned)
+				statement.setInt(3, report.merged)
+				statement.setInt(4, report.undone)
+				statement.setInt(5, report.reindexedTitles)
+				statement.setLong(6, runId)
+				statement.executeUpdate()
+			}
+		}
+	}
+
+	override fun failDedupeRun(runId: Long, error: String) {
+		dataSource.connection.use { connection ->
+			connection.prepareStatement(
+				"UPDATE dedupe_sweep_run SET finished_at = now(), status = 'failed', error = ? WHERE id = ?",
+			).use { statement ->
+				statement.setString(1, error)
+				statement.setLong(2, runId)
+				statement.executeUpdate()
+			}
+		}
+	}
+
+	override fun acknowledgeUnfinishedDedupeRuns(): Int = dataSource.connection.use { connection ->
+		connection.prepareStatement(
+			"UPDATE dedupe_sweep_run SET finished_at = now(), status = 'acknowledged' WHERE status = 'running'",
+		).use { it.executeUpdate() }
+	}
+
+	/**
+	 * Every active work with what [DuplicateFinder] needs, in a handful of full scans.
+	 *
+	 * Unbounded by design: it holds the whole catalogue in memory, which is what took the server down at
+	 * several hundred thousand works. The sweep uses [forEachDedupeBucket] / [dedupeCandidates] instead;
+	 * this one is kept as the reference that the bounded path must agree with (the tests compare the two
+	 * plans), and is ordered by id so that the comparison does not depend on the order the heap happens
+	 * to be read in.
+	 */
 	fun dedupeSnapshot(): List<DedupeWork> = dataSource.connection.use { connection ->
 		fun <T> query(sql: String, read: (java.sql.ResultSet) -> T): List<T> =
 			connection.prepareStatement(sql).use { statement ->
@@ -2534,7 +2758,7 @@ class WorkRepository(internal val dataSource: DataSource) {
 			""".trimIndent(),
 		) { it.getLong(1) }.toSet()
 
-		query("SELECT id, canonical_title, year, content_type FROM work WHERE merged_into IS NULL") { rows ->
+		query("SELECT id, canonical_title, year, content_type FROM work WHERE merged_into IS NULL ORDER BY id") { rows ->
 			val id = rows.getLong(1)
 			DedupeWork(
 				id = id,
@@ -2546,6 +2770,229 @@ class WorkRepository(internal val dataSource: DataSource) {
 				activity = activity[id] ?: 0,
 			)
 		}.filterNot { it.id in placeholderOnly }
+	}
+
+	/**
+	 * The works [DuplicateFinder.plan] can possibly act on, loaded in bounded memory: the same list
+	 * [dedupeSnapshot] would give, cut down to the works that share a normalized title key with another.
+	 */
+	fun dedupeCandidates(
+		worksPerBatch: Int = DEDUPE_WORKS_PER_BATCH,
+		candidateChunk: Int = DEDUPE_CANDIDATE_CHUNK,
+		expectedKeys: Long? = null,
+	): List<DedupeWork> = dataSource.connection.use { connection ->
+		require(worksPerBatch > 0 && candidateChunk > 0)
+		val census = buildKeyCensus(connection, worksPerBatch, expectedKeys)
+		val marked = LongList()
+		scanActiveWorks(connection, worksPerBatch) { id, canonical, trusted ->
+			if (census.isCandidate(KeyCensus.keysOf(canonical, trusted))) marked.add(id)
+		}
+		loadCandidateChunks(connection, marked.toArray(), candidateChunk)
+	}
+
+	/**
+	 * Streams candidate works to [visit] in bounded memory even when hundreds of thousands of works
+	 * collide on title keys (live data shape).
+	 *
+	 * When the colliding candidate count fits within [maxCandidatesPerPass], yields a single bucket
+	 * identical to [dedupeCandidates]. Otherwise partitions the live key hashes into deterministic
+	 * buckets so each bucket loads at most ~[maxCandidatesPerPass] works at a time. [visit] returns
+	 * `true` to continue to the next bucket or `false` to stop early (e.g. once `maxMergesPerRun` is hit).
+	 */
+	fun forEachDedupeBucket(
+		maxCandidatesPerPass: Int = WorkDeduplicator.DEFAULT_MAX_CANDIDATES_PER_PASS,
+		worksPerBatch: Int = DEDUPE_WORKS_PER_BATCH,
+		candidateChunk: Int = DEDUPE_CANDIDATE_CHUNK,
+		expectedKeys: Long? = null,
+		visit: (DedupeCandidateBucket) -> Boolean,
+	) {
+		require(maxCandidatesPerPass > 0 && worksPerBatch > 0 && candidateChunk > 0)
+		val census = dataSource.connection.use { connection ->
+			buildKeyCensus(connection, worksPerBatch, expectedKeys)
+		}
+
+		// Second pass: collect candidate ids if they fit in one pass, or count them to size buckets.
+		val singlePass = LongList()
+		var markedCount = 0
+		dataSource.connection.use { connection ->
+			scanActiveWorks(connection, worksPerBatch) { id, canonical, trusted ->
+				if (census.isCandidate(KeyCensus.keysOf(canonical, trusted))) {
+					markedCount++
+					if (markedCount <= maxCandidatesPerPass) singlePass.add(id)
+				}
+			}
+		}
+
+		if (markedCount == 0) return
+
+		if (markedCount <= maxCandidatesPerPass) {
+			val works = dataSource.connection.use { connection ->
+				loadCandidateChunks(connection, singlePass.toArray(), candidateChunk)
+			}
+			visit(DedupeCandidateBucket(works = works))
+			return
+		}
+
+		val buckets = ((markedCount + maxCandidatesPerPass - 1) / maxCandidatesPerPass).coerceAtLeast(2)
+		for (bucket in 0 until buckets) {
+			val bucketIds = LongList()
+			val trustedAllowed = HashSet<Long>()
+			dataSource.connection.use { connection ->
+				scanActiveWorks(connection, worksPerBatch) { id, canonical, trusted ->
+					val keys = KeyCensus.keysOf(canonical, trusted)
+					if (census.isCandidateInBucket(keys, bucket, buckets)) {
+						bucketIds.add(id)
+						if (census.allLiveCanonicalInBucket(keys, bucket, buckets)) {
+							trustedAllowed.add(id)
+						}
+					}
+				}
+			}
+			if (bucketIds.size == 0) continue
+			val works = dataSource.connection.use { connection ->
+				loadCandidateChunks(connection, bucketIds.toArray(), candidateChunk)
+			}
+			val keepGoing = visit(
+				DedupeCandidateBucket(
+					works = works,
+					keyFilter = { key -> KeyCensus.bucketOf(KeyCensus.hash64(key), buckets) == bucket },
+					allowTrustedMatch = { id -> id in trustedAllowed },
+				),
+			)
+			if (!keepGoing) return
+		}
+	}
+
+	private fun buildKeyCensus(connection: Connection, worksPerBatch: Int, expectedKeys: Long?): KeyCensus {
+		val estimate = expectedKeys ?: connection.createStatement().use { statement ->
+			statement.executeQuery(
+				"SELECT greatest(w.reltuples, 0)::bigint + greatest(t.reltuples, 0)::bigint " +
+					"FROM pg_class w, pg_class t WHERE w.oid = 'work'::regclass AND t.oid = 'work_title'::regclass",
+			).use { rows -> if (rows.next()) rows.getLong(1) else 0L }
+		}
+		val census = KeyCensus.forExpectedKeys(estimate)
+		scanActiveWorks(connection, worksPerBatch) { _, canonical, trusted ->
+			census.add(KeyCensus.keysOf(canonical, trusted))
+		}
+		return census
+	}
+
+	private fun loadCandidateChunks(connection: Connection, ids: LongArray, candidateChunk: Int): List<DedupeWork> =
+		buildList(ids.size) {
+			for (from in ids.indices step candidateChunk) {
+				addAll(loadDedupeWorks(connection, ids.copyOfRange(from, minOf(from + candidateChunk, ids.size))))
+			}
+		}
+
+	/** Walks the active works in id order, [perBatch] at a time, with their canonical and trusted titles. */
+	private fun scanActiveWorks(
+		connection: Connection,
+		perBatch: Int,
+		visit: (id: Long, canonicalTitle: String, trustedTitles: List<String>) -> Unit,
+	) {
+		var after = Long.MIN_VALUE
+		while (true) {
+			val ids = ArrayList<Long>(perBatch)
+			val titles = ArrayList<String>(perBatch)
+			connection.prepareStatement(
+				"SELECT id, canonical_title FROM work WHERE merged_into IS NULL AND id > ? ORDER BY id LIMIT ?",
+			).use { statement ->
+				statement.setLong(1, after)
+				statement.setInt(2, perBatch)
+				statement.executeQuery().use { rows ->
+					while (rows.next()) {
+						ids += rows.getLong(1)
+						titles += rows.getString(2)
+					}
+				}
+			}
+			if (ids.isEmpty()) return
+			val trusted = HashMap<Long, MutableList<String>>()
+			connection.prepareStatement(
+				"SELECT DISTINCT t.work_id, t.title_raw FROM work_title t $ACTIVE_WORK " +
+					"WHERE t.weight >= ${WorkResolver.MIN_TRUSTED_TITLE_WEIGHT} AND t.work_id > ? AND t.work_id <= ?",
+			).use { statement ->
+				statement.setLong(1, after)
+				statement.setLong(2, ids.last())
+				statement.executeQuery().use { rows ->
+					while (rows.next()) trusted.getOrPut(rows.getLong(1)) { mutableListOf() } += rows.getString(2)
+				}
+			}
+			ids.indices.forEach { visit(ids[it], titles[it], trusted[ids[it]].orEmpty()) }
+			after = ids.last()
+		}
+	}
+
+	/** [dedupeSnapshot]'s rows and filters, for just the works in [ids] (ascending). */
+	private fun loadDedupeWorks(connection: Connection, ids: LongArray): List<DedupeWork> {
+		val array = connection.createArrayOf("bigint", ids.toTypedArray())
+		fun <T> query(sql: String, arrays: Int = 1, read: (java.sql.ResultSet) -> T): List<T> =
+			connection.prepareStatement(sql).use { statement ->
+				for (index in 1..arrays) statement.setArray(index, array)
+				statement.executeQuery().use { rows -> buildList { while (rows.next()) add(read(rows)) } }
+			}
+
+		val trusted = query(
+			"SELECT DISTINCT t.work_id, t.title_raw FROM work_title t $ACTIVE_WORK " +
+				"WHERE t.weight >= ${WorkResolver.MIN_TRUSTED_TITLE_WEIGHT} AND t.work_id = ANY(?)",
+		) { it.getLong(1) to it.getString(2) }.groupBy({ it.first }, { it.second })
+		val externals = query(
+			"SELECT e.work_id, e.provider, e.external_id FROM work_external_id e " +
+				"JOIN work w ON w.id = e.work_id AND w.merged_into IS NULL WHERE e.work_id = ANY(?)",
+		) { Triple(it.getLong(1), it.getString(2), it.getString(3)) }
+			.groupBy { it.first }
+			.mapValues { (_, rows) -> rows.groupBy({ it.second }, { it.third }).mapValues { it.value.toSet() } }
+		val activity = query(
+			"""
+			SELECT work_id, count(*) FROM (
+				SELECT work_id FROM rating WHERE work_id = ANY(?)
+				UNION ALL SELECT work_id FROM comment WHERE work_id = ANY(?)
+				UNION ALL SELECT work_id FROM work_alias_observation WHERE work_id = ANY(?)
+			) content GROUP BY work_id
+			""".trimIndent(),
+			arrays = 3,
+		) { it.getLong(1) to it.getInt(2) }.toMap()
+
+		// Same rule as the snapshot: a work only a device-local placeholder source ever reported takes no part.
+		val placeholderOnly = query(
+			"""
+			SELECT work_id FROM (
+				SELECT work_id, source FROM work_alias_observation WHERE work_id = ANY(?)
+				UNION ALL SELECT work_id, source FROM work_alias WHERE work_id = ANY(?)
+			) seen GROUP BY work_id
+			HAVING bool_and(source IN (${WorkLimits.NON_NETWORK_SOURCES.joinToString(",") { "'$it'" }}))
+			""".trimIndent(),
+			arrays = 2,
+		) { it.getLong(1) }.toSet()
+
+		return query(
+			"SELECT id, canonical_title, year, content_type FROM work WHERE merged_into IS NULL AND id = ANY(?) ORDER BY id",
+		) { rows ->
+			val id = rows.getLong(1)
+			DedupeWork(
+				id = id,
+				canonicalTitle = rows.getString(2),
+				year = rows.getInt(3).takeUnless { rows.wasNull() },
+				contentType = rows.getString(4),
+				trustedTitles = trusted[id].orEmpty(),
+				externalIds = externals[id].orEmpty(),
+				activity = activity[id] ?: 0,
+			)
+		}.filterNot { it.id in placeholderOnly }
+	}
+
+	/** A growable list of longs without boxing, for the ids the first sweep pass marks. */
+	private class LongList {
+		private var items = LongArray(1024)
+		var size = 0
+			private set
+
+		fun add(value: Long) {
+			if (size == items.size) items = items.copyOf(size * 2)
+			items[size++] = value
+		}
+
+		fun toArray(): LongArray = items.copyOf(size)
 	}
 
 	/** Automatic merges still in effect, as (from, into), for re-checking against current guards. */
@@ -2590,47 +3037,73 @@ class WorkRepository(internal val dataSource: DataSource) {
 	 * Adds the keys the current [TitleNormalizer] produces for stored titles but that are not indexed
 	 * yet. Stale keys are left alone: they can only ever make an exact lookup hit, never miss.
 	 *
+	 * Works through the active works in id order, [worksPerBatch] at a time, and inserts each batch's
+	 * missing keys before reading the next, so memory is bounded by a batch rather than by the table and
+	 * every statement stays short. A work's titles are all in its own batch, so the rows added are the same
+	 * as with one pass over everything.
+	 *
 	 * @return the number of key rows added
 	 */
-	fun reindexTitleKeys(): Int = dataSource.connection.use { connection ->
+	fun reindexTitleKeys(worksPerBatch: Int = REINDEX_WORKS_PER_BATCH): Int = dataSource.connection.use { connection ->
+		require(worksPerBatch > 0)
 		data class Title(val workId: Long, val raw: String, val lang: String?, val kind: String)
 
-		val indexed = HashMap<Title, Pair<MutableSet<String>, Double>>()
-		connection.prepareStatement(
-			"SELECT t.work_id, t.title_raw, t.lang, t.kind, t.title_norm, t.weight FROM work_title t $ACTIVE_WORK",
-		).use { statement ->
-			statement.fetchSize = 5_000
-			statement.executeQuery().use { rows ->
-				while (rows.next()) {
-					val title = Title(rows.getLong(1), rows.getString(2), rows.getString(3), rows.getString(4))
-					val (keys, weight) = indexed.getOrPut(title) { mutableSetOf<String>() to rows.getDouble(6) }
-					keys += rows.getString(5)
-					if (rows.getDouble(6) > weight) indexed[title] = keys to rows.getDouble(6)
+		var added = 0
+		var after = Long.MIN_VALUE
+		while (true) {
+			val last = connection.prepareStatement(
+				"SELECT max(id) FROM (SELECT id FROM work WHERE merged_into IS NULL AND id > ? ORDER BY id LIMIT ?) batch",
+			).use { statement ->
+				statement.setLong(1, after)
+				statement.setInt(2, worksPerBatch)
+				statement.executeQuery().use { rows ->
+					rows.next()
+					rows.getLong(1).takeUnless { rows.wasNull() }
+				}
+			} ?: break
+
+			val indexed = HashMap<Title, Pair<MutableSet<String>, Double>>()
+			connection.prepareStatement(
+				"SELECT t.work_id, t.title_raw, t.lang, t.kind, t.title_norm, t.weight FROM work_title t $ACTIVE_WORK " +
+					"WHERE t.work_id > ? AND t.work_id <= ?",
+			).use { statement ->
+				statement.setLong(1, after)
+				statement.setLong(2, last)
+				statement.executeQuery().use { rows ->
+					while (rows.next()) {
+						val title = Title(rows.getLong(1), rows.getString(2), rows.getString(3), rows.getString(4))
+						val (keys, weight) = indexed.getOrPut(title) { mutableSetOf<String>() to rows.getDouble(6) }
+						keys += rows.getString(5)
+						if (rows.getDouble(6) > weight) indexed[title] = keys to rows.getDouble(6)
+					}
 				}
 			}
-		}
-		val missing = indexed.flatMap { (title, stored) ->
-			(TitleNormalizer.keys(title.raw) - stored.first).map { key -> Triple(title, key, stored.second) }
-		}
-		if (missing.isEmpty()) return@use 0
-		connection.prepareStatement(
-			"""
-			INSERT INTO work_title (work_id, title_raw, title_norm, lang, kind, weight)
-			VALUES (?, ?, ?, ?, ?, ?)
-			ON CONFLICT (work_id, title_norm, kind) DO NOTHING
-			""".trimIndent(),
-		).use { statement ->
-			missing.forEach { (title, key, weight) ->
-				statement.setLong(1, title.workId)
-				statement.setString(2, title.raw)
-				statement.setString(3, key)
-				statement.setString(4, title.lang)
-				statement.setString(5, title.kind)
-				statement.setDouble(6, weight)
-				statement.addBatch()
+			val missing = indexed.flatMap { (title, stored) ->
+				(TitleNormalizer.keys(title.raw) - stored.first).map { key -> Triple(title, key, stored.second) }
 			}
-			statement.executeBatch().count { it != 0 }
+			if (missing.isNotEmpty()) {
+				connection.prepareStatement(
+					"""
+					INSERT INTO work_title (work_id, title_raw, title_norm, lang, kind, weight)
+					VALUES (?, ?, ?, ?, ?, ?)
+					ON CONFLICT (work_id, title_norm, kind) DO NOTHING
+					""".trimIndent(),
+				).use { statement ->
+					missing.forEach { (title, key, weight) ->
+						statement.setLong(1, title.workId)
+						statement.setString(2, title.raw)
+						statement.setString(3, key)
+						statement.setString(4, title.lang)
+						statement.setString(5, title.kind)
+						statement.setDouble(6, weight)
+						statement.addBatch()
+					}
+					added += statement.executeBatch().count { it != 0 }
+				}
+			}
+			after = last
 		}
+		added
 	}
 
 	fun hasUserContent(workId: Long): Boolean = dataSource.connection.use { connection ->
@@ -2701,6 +3174,10 @@ class WorkRepository(internal val dataSource: DataSource) {
 					"INSERT INTO work_genre (work_id, genre, origin, reporters) " +
 						"SELECT ?, genre, origin, reporters FROM work_genre WHERE work_id = ? " +
 						"ON CONFLICT DO NOTHING",
+					"INSERT INTO work_catalogue_recommendation (work_id, target_provider, target_external_id, kind, weight) " +
+						"SELECT ?, target_provider, target_external_id, kind, weight FROM work_catalogue_recommendation WHERE work_id = ? " +
+						"ON CONFLICT (work_id, target_provider, target_external_id, kind) DO UPDATE " +
+						"SET weight = GREATEST(work_catalogue_recommendation.weight, EXCLUDED.weight)",
 					"UPDATE work_external_id SET work_id = ? WHERE work_id = ?",
 					"UPDATE comment SET work_id = ? WHERE work_id = ?",
 				).forEach { sql ->
@@ -3031,9 +3508,62 @@ class WorkRepository(internal val dataSource: DataSource) {
 		}
 	}
 
-	private companion object {
+	internal companion object {
 
 		private val log = org.slf4j.LoggerFactory.getLogger(WorkRepository::class.java)
+
+		/**
+		 * Maps a raw catalogue recommendation `(kind, weight, direction)` onto `(0.0, 1.0]`.
+		 * Human-curated recommendations (`user`) outrank automated tag overlap (`category`), and direct
+		 * outgoing recommendations outrank reverse incoming ones.
+		 */
+		internal fun catalogueRecommendationStrength(kind: String, weight: Int, outgoing: Boolean = true): Double {
+			if (weight <= 0) return 0.0
+			val base = when (kind) {
+				CatalogueRecommendation.KIND_USER ->
+					(ln(1.0 + weight) / ln(1.0 + MU_USER_REC_SATURATION)).coerceIn(MU_USER_REC_FLOOR, 1.0)
+				CatalogueRecommendation.KIND_CATEGORY ->
+					CATALOGUE_CATEGORY_REC_SCALE *
+						(ln(1.0 + weight) / ln(1.0 + MU_CATEGORY_REC_SATURATION)).coerceIn(0.0, 1.0)
+				else -> 0.0
+			}
+			return if (outgoing) base else base * CATALOGUE_REVERSE_REC_SCALE
+		}
+
+		internal fun computeSimilarityScore(
+			genre: Double,
+			bestGenre: Double,
+			coReadCosine: Double,
+			catalogueRec: Double = 0.0,
+			bayesian: Double? = null,
+			globalMean: Double? = null,
+			readers: Int = 0,
+			year: Int? = null,
+			ownYear: Int? = null,
+			passers: Int = 0,
+		): Double {
+			val base = genre +
+				CO_READ_WEIGHT * bestGenre * coReadCosine +
+				CATALOGUE_REC_WEIGHT * bestGenre * catalogueRec.coerceIn(0.0, 1.0)
+			val quality = if (bayesian != null && globalMean != null) {
+				1.0 + QUALITY_WEIGHT * ((bayesian - globalMean) / RATING_HALF_SPAN).coerceIn(-1.0, 1.0)
+			} else {
+				1.0
+			}
+			val readership = 1.0 + READERSHIP_WEIGHT *
+				(ln(1.0 + readers) / ln(1.0 + READERSHIP_SATURATION)).coerceAtMost(1.0)
+			val era = if (year != null && ownYear != null) {
+				YEAR_FLOOR + (1.0 - YEAR_FLOOR) * exp(-abs(year - ownYear) / YEAR_SCALE)
+			} else {
+				1.0
+			}
+			val passed = if (passers >= PassRule.MIN_ACCOUNTS) {
+				1.0 - PassRule.WEIGHT * passers / (passers + readers).toDouble()
+			} else {
+				1.0
+			}
+			return base * quality * readership * era * passed
+		}
 
 		const val ALIAS_AGREEMENT_REQUIRED = 5
 
@@ -3099,6 +3629,25 @@ class WorkRepository(internal val dataSource: DataSource) {
 		/** A perfectly co-read work (cosine 1) adds one and a half times the answer's best genre score. */
 		const val CO_READ_WEIGHT = 1.5
 
+		/** Catalogue recommendations considered per answer, strongest first. */
+		const val CATALOGUE_REC_NEIGHBOURS = 50
+
+		/** Strong human catalogue recommendation adds 1.25x best genre score (just under co-reading). */
+		const val CATALOGUE_REC_WEIGHT = 1.25
+
+		/** Minimum normalized strength for even a single human-curated MangaUpdates recommendation. */
+		const val MU_USER_REC_FLOOR = 0.25
+
+		/** Human recommendation weight at which strength saturates at 1.0. */
+		const val MU_USER_REC_SATURATION = 20.0
+
+		/** Automated MangaUpdates category_recommendations cap at half the strength of user recs. */
+		const val CATALOGUE_CATEGORY_REC_SCALE = 0.5
+		const val MU_CATEGORY_REC_SATURATION = 30_000.0
+
+		/** Reverse (B recommends A) signal is slightly softer than direct (A recommends B). */
+		const val CATALOGUE_REVERSE_REC_SCALE = 0.7
+
 		/** The quality prior moves a score by at most this fraction either way. */
 		const val QUALITY_WEIGHT = 0.15
 
@@ -3133,6 +3682,18 @@ class WorkRepository(internal val dataSource: DataSource) {
 		/** Observations per account bucket when reading them in: one bucket is one statement. */
 		const val CO_READ_OBSERVATIONS_PER_BUCKET = 500_000L
 		const val CO_READ_MAX_BATCHES = 256
+
+		/** Works per slice when the duplicate sweep tallies title keys: small enough for a statement of milliseconds. */
+		const val DEDUPE_WORKS_PER_BATCH = 5_000
+
+		/** Candidate ids loaded per `= ANY(?)` query by the duplicate sweep. */
+		const val DEDUPE_CANDIDATE_CHUNK = 1_000
+
+		/** Works per slice when title keys are reindexed. */
+		const val REINDEX_WORKS_PER_BATCH = 5_000
+
+		/** Advisory lock id serializing duplicate-sweep run start checks. */
+		const val DEDUPE_RUN_LOCK = 0x4B524444L
 
 		/** Half-life on coverage freshness. Slower than the score's seven days: a source keeping a
 		 * finished series is still carrying it, it just has nothing new to report. */

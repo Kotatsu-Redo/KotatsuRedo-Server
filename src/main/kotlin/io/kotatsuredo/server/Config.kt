@@ -1,6 +1,7 @@
 package io.kotatsuredo.server
 
 import io.kotatsuredo.server.comments.CommentRules
+import io.kotatsuredo.server.works.WorkDeduplicator
 import java.util.Base64
 
 /**
@@ -34,6 +35,10 @@ data class Config(
 	val bootstrapModerator: Pair<String, String>?,
 	/** Shortest comment the server will take. Tunable without a rebuild; see CommentService. */
 	val commentMinLength: Int,
+	/** Whether the bounded duplicate-works sweep runs on its schedule. */
+	val dedupeSweepEnabled: Boolean = true,
+	/** Maximum merges applied per duplicate sweep; caps blast radius and drains backlogs gradually. */
+	val dedupeMaxMergesPerRun: Int = WorkDeduplicator.MAX_MERGES_PER_RUN,
 ) {
 
 	val isProduction: Boolean get() = environment == "production"
@@ -47,6 +52,9 @@ data class Config(
 		require(database.maxPoolSize in 1..128) { "DATABASE_POOL_SIZE must be between 1 and 128" }
 		require(commentMinLength in 1..CommentRules.MAX_BODY_LENGTH) {
 			"COMMENT_MIN_LENGTH must be between 1 and ${CommentRules.MAX_BODY_LENGTH}"
+		}
+		require(dedupeMaxMergesPerRun in 1..WorkDeduplicator.MAX_CONFIGURABLE_MERGES_PER_RUN) {
+			"DEDUPE_MAX_MERGES_PER_RUN must be between 1 and ${WorkDeduplicator.MAX_CONFIGURABLE_MERGES_PER_RUN}"
 		}
 		require(devicePepper.length >= MIN_DEVICE_PEPPER_LENGTH && devicePepper != EXAMPLE_DEVICE_PEPPER) {
 			"DEVICE_PEPPER must be a unique random secret of at least $MIN_DEVICE_PEPPER_LENGTH characters"
@@ -101,6 +109,9 @@ data class Config(
 				rulesUrl = env.optional("RULES_URL") ?: "/rules",
 				commentMinLength = env.optionalInt("COMMENT_MIN_LENGTH")
 					?: CommentRules.MIN_BODY_LENGTH,
+				dedupeSweepEnabled = env.optionalBoolean("DEDUPE_SWEEP_ENABLED") ?: true,
+				dedupeMaxMergesPerRun = env.optionalInt("DEDUPE_MAX_MERGES_PER_RUN")
+					?: WorkDeduplicator.MAX_MERGES_PER_RUN,
 				bootstrapModerator = bootstrapUsername?.let { it to requireNotNull(bootstrapPassword) },
 				database = database,
 			).also { it.validate() }
