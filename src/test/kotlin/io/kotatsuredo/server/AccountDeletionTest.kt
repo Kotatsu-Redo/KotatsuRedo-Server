@@ -74,6 +74,20 @@ class AccountDeletionTest {
 	}
 
 	@Test
+	fun `deleting an account erases the authors it reported`() {
+		val workId = works.createWork("Authored Manga", 2021, "manga", nsfw = false)
+		val leaving = user("leaving-authors")
+		val staying = user("staying-authors")
+		works.observeCreators(workId, leaving.id, listOf("Naoki Urasawa"))
+		works.observeCreators(workId, staying.id, listOf("Naoki Urasawa"))
+
+		identities.deleteEverything(leaving.id)
+
+		assertEquals(emptyList(), works.creatorObservationsByPage(leaving.id, null, 10))
+		assertEquals(1, works.creatorObservationsByPage(staying.id, null, 10).size)
+	}
+
+	@Test
 	fun `deleting an account does not delete other people's replies`() {
 		val workId = works.createWork("Some Manga", 2018, "manga", nsfw = false)
 		val leaving = user("leaving")

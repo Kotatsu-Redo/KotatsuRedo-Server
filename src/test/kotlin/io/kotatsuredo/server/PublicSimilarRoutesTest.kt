@@ -14,6 +14,12 @@ import io.kotatsuredo.server.works.WorkRepository
 import io.kotatsuredo.server.works.WorkResolver
 import io.ktor.client.request.get
 import io.ktor.client.request.header
+import io.ktor.client.request.post
+import io.ktor.client.request.setBody
+import io.ktor.http.ContentType
+import io.ktor.http.contentType
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
 import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpHeaders
@@ -257,6 +263,53 @@ class PublicSimilarRoutesTest {
 			json.decodeFromString<SimilarWorksResponse>(anonymous.bodyAsText()),
 			json.decodeFromString<SimilarWorksResponse>(viaAccount.bodyAsText()),
 		)
+	}
+
+	@Serializable
+	private data class LegacySimilarWorkDto(
+		@SerialName("work_id") val workId: String,
+		val title: String,
+		val score: Double = 0.0,
+		@SerialName("shared_genres") val sharedGenres: Int = 0,
+	)
+
+	@Serializable
+	private data class LegacySimilarWorksResponse(
+		@SerialName("work_id") val workId: String,
+		val similar: List<LegacySimilarWorkDto> = emptyList(),
+	)
+
+	/**
+	 * Previous app releases do not send `authors` on `/works/resolve` and do not know about `reasons`,
+	 * `relation`, or `creators` on `/similar`. Both paths must stay 100% backward compatible.
+	 */
+	@Test
+	fun `previous app versions resolve without authors and decode stage 2 similar responses cleanly`() = testApplication {
+		setup()
+		val (seed, candidate) = seedAndCandidate()
+		seen("SOURCE_A", "/manga/the-seed", seed, user("a"), user("b"))
+		works.applyCatalogueCreators(seed, listOf(io.kotatsuredo.server.catalogue.CatalogueCreator("name:legacy author", "author")))
+		works.applyCatalogueCreators(candidate, listOf(io.kotatsuredo.server.catalogue.CatalogueCreator("name:legacy author", "author")))
+
+		// Legacy resolve payload omitting `authors` must still succeed.
+		user("legacy-client")
+		val resolveRes = client.post("/v1/works/resolve") {
+			header(HttpHeaders.Authorization, "Bearer ${secret("legacy-client")}")
+			contentType(ContentType.Application.Json)
+			setBody("""{"works":[{"source":"SOURCE_A","key":"/manga/legacy-item","title":"Legacy Item","genres":["Action"]}]}""")
+		}
+		assertEquals(HttpStatusCode.OK, resolveRes.status)
+
+		// Stage 2 response includes additive fields, and a legacy client (ignoreUnknownKeys = true) decodes it cleanly.
+		val raw = similar("SOURCE_A", "/manga/the-seed").bodyAsText()
+		val legacyDecoded = json.decodeFromString<LegacySimilarWorksResponse>(raw)
+		assertEquals(seed.toString(), legacyDecoded.workId)
+		assertEquals(candidate.toString(), legacyDecoded.similar.single().workId)
+		assertTrue(legacyDecoded.similar.single().score > 0.0)
+
+		val stage2Decoded = json.decodeFromString<SimilarWorksResponse>(raw)
+		assertTrue("same_creator" in stage2Decoded.similar.single().reasons)
+		assertTrue(stage2Decoded.similar.single().creators.isNotEmpty())
 	}
 
 	private fun rowCounts(tables: List<String>): Map<String, Long> = source.connection.use { connection ->

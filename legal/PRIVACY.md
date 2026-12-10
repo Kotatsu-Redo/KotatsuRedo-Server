@@ -88,13 +88,13 @@ work. If that key is lost, the server cannot recover the account; a new key crea
 The same manga has a different address on every source, so to show its ratings and comments the app
 asks the server which work an entry is. It does that when you open a manga's page, and — for
 suggestions — for a few of the titles you read or favourited most recently. It sends what the source
-shows: the entry's address on that source, its titles, year, type and genres, and the address of its
+shows: the entry's address on that source, its titles, year, type, genres, authors, and the address of its
 cover image.
 
 The server keeps a note of each entry your account asked about: the source, the entry's address on
-it, the work it matched, the title it was matched on, the genres the source listed, and the cover
+it, the work it matched, the title it was matched on, the genres and authors the source listed, and the cover
 address. These notes are how it learns that two sources carry the same work. Nothing is trusted on one
-account's word: an entry is only relied on, a genre only published, a source only listed as carrying a
+account's word: an entry is only relied on, a genre or author only published, a source only listed as carrying a
 work, and a cover address only passed on once several accounts have reported the same thing. The notes
 themselves are never shown to anyone.
 
@@ -107,9 +107,11 @@ They are, plainly, a record of which manga you opened while the community featur
 are in your export, and they are deleted with your account.
 
 From these notes the server also counts, for pairs of works, how many accounts opened both — that is
-what lets a suggestion say that people who read one manga often read another. A pair is kept only
-when at least ten accounts opened both, and the count is all that is kept: it records no account. It
-is rebuilt from scratch every day, so an account deleted today has left it by tomorrow.
+what lets a suggestion say that people who read one manga often read another. Works an account rated
+poorly (two stars or below) are left out of its contribution, and pairs it rated highly together
+(four stars or above) carry more weight. A pair is kept only when at least ten accounts opened both,
+and only the aggregate count and score are kept: it records no account. It is rebuilt from scratch
+every day, so an account deleted today has left it by tomorrow.
 
 ### The manga you pass on
 
@@ -279,7 +281,7 @@ Two of them are buttons in the app rather than requests to us, which is delibera
 - **Erasure** — *Settings → Community → Delete my data*. Immediate, no confirmation loop.
 - **Access and portability** — *Settings → Community → Export my data*. Downloads everything the
   server holds about your account as a JSON file: your comments (including any a moderator removed),
-  your ratings, your votes, the notes of the manga you opened including the genres and cover addresses
+  your ratings, your votes, the notes of the manga you opened including the genres, authors and cover addresses
   in them, the manga you passed on, your nickname, whether you are marked as a supporter, and when the account was created.
 
 For correction, restriction or objection, or to complain about how this is run, reach us through the

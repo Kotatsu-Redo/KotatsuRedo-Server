@@ -57,6 +57,7 @@ class ExportRoutesTest {
 				it.execute(
 					"TRUNCATE comment, comment_vote, rating, work_rating_agg, work, work_title, " +
 						"work_alias, work_alias_observation, work_genre_observation, work_genre, " +
+						"work_creator_observation, work_creator, " +
 						"work_cover_hash, work_external_id, work_relation, work_merge_log, " +
 						"app_user, user_active_day, app_device, device_ban, ban_evasion_flag CASCADE",
 				)
@@ -137,6 +138,8 @@ class ExportRoutesTest {
 		works.observeAlias("SOURCE_A", "/manga/some-manga", other.id, workId, listOf("some manga"))
 		works.observeGenres(workId, me.id, listOf("Romance", "not a genre"))
 		works.observeGenres(workId, other.id, listOf("Action"))
+		works.observeCreators(workId, me.id, listOf("Kentaro Miura", "Anonymous"))
+		works.observeCreators(workId, other.id, listOf("Eiichiro Oda"))
 
 		val export = client.get("/v1/identity/export") {
 			header(HttpHeaders.Authorization, "Bearer ${testSecret("reader")}")
@@ -149,6 +152,7 @@ class ExportRoutesTest {
 		assertTrue(export.opened.all { it.workId == workId.toString() })
 		assertEquals(listOf("some manga"), export.opened.first().titleKeys)
 		assertEquals(listOf("romance"), export.genres.map { it.genre }, "only recognised terms are held")
+		assertEquals(listOf("name:kentaro miura"), export.authors.map { it.author }, "only normalised non-placeholder authors are held")
 	}
 
 	/** The privacy notice lists what the export holds, and these two are in that list. */

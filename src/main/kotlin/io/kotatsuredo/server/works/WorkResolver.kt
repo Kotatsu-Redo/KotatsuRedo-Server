@@ -86,6 +86,10 @@ class WorkResolver(
 						repository.observeCover(fingerprint.source, fingerprint.sourceKey, reporterId, fingerprint.coverUrl)
 					}.onFailure { log.warn("Failed to record a cover for work {}", resolution.workId, it) }
 				}
+				if (reporterId != null && fingerprint.authors.isNotEmpty()) {
+					runCatching { repository.observeCreators(resolution.workId, reporterId, fingerprint.authors) }
+						.onFailure { log.warn("Failed to record authors for work {}", resolution.workId, it) }
+				}
 				resolution
 			}
 		}

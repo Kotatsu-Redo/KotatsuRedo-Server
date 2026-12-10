@@ -38,7 +38,7 @@ class CoReading(private val repository: WorkRepository) {
 	/** Waits out startup first: a deploy should not open with the heaviest read the server makes. */
 	fun schedule(
 		scope: CoroutineScope,
-		initialDelay: Duration = 20.minutes,
+		initialDelay: Duration = 5.minutes,
 		interval: Duration = 24.hours,
 	) = scope.launch(Dispatchers.IO) {
 		delay(initialDelay)

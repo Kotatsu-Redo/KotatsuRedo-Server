@@ -53,6 +53,8 @@ data class FingerprintDto(
 	/** The source's own genre labels. Unrecognised ones are dropped server-side. */
 	val genres: List<String> = emptyList(),
 	@SerialName("cover_url") val coverUrl: String? = null,
+	/** Authors reported by the source; promoted to `work_creator` once established accounts agree. */
+	val authors: List<String> = emptyList(),
 )
 
 @Serializable
@@ -90,6 +92,12 @@ data class SimilarWorkDto(
 	val score: Double = 0.0,
 	/** Where to read it: the sources that carry it, best corroborated first. */
 	val sources: List<WorkSourceDto> = emptyList(),
+	/** Additive Stage 2 signal hints (`co_read`, `catalogue_rec`, `same_creator`, `shared_tags`, `shared_genres`). */
+	val reasons: List<String> = emptyList(),
+	/** Additive Stage 2 story relation to the seed (`sequel`, `prequel`, `side_story`, `alternative_version`). */
+	val relation: String? = null,
+	/** Additive Stage 2 opaque creator hashes for cross-seed de-crowding on the client. */
+	val creators: List<String> = emptyList(),
 )
 
 @Serializable
@@ -262,6 +270,7 @@ fun Route.workRoutes(
 							// most of them anyway.
 							genres = dto.genres.take(Genres.MAX_GENRES_PER_WORK * 2),
 							coverUrl = CoverUrls.clean(dto.coverUrl),
+							authors = dto.authors.take(MAX_AUTHORS_PER_RESOLVE),
 						),
 						reporterId = caller.identity.id,
 					) {
@@ -413,6 +422,9 @@ private const val MAX_EXTERNAL_PROVIDER = 32
 private const val MAX_EXTERNAL_ID = 128
 private const val MAX_GENRE_LABELS = 200
 private const val MAX_GENRE_LABEL = 60
+private const val MAX_AUTHOR_LABELS = 20
+private const val MAX_AUTHOR_LABEL = 120
+private const val MAX_AUTHORS_PER_RESOLVE = 10
 private const val MAX_CONTENT_TYPE = 32
 private const val MAX_EVIDENCE = 200
 private val SOURCE_PATTERN = Regex("[A-Za-z0-9_.-]+")
@@ -441,7 +453,9 @@ private fun FingerprintDto.isValid(): Boolean =
 		// ordinary - sources tag generously - and failing its fingerprint would cost the reader the
 		// work's ratings and comments over a category nobody needs.
 		genres.size <= MAX_GENRE_LABELS &&
-		genres.all { it.length <= MAX_GENRE_LABEL }
+		genres.all { it.length <= MAX_GENRE_LABEL } &&
+		authors.size <= MAX_AUTHOR_LABELS &&
+		authors.all { it.length <= MAX_AUTHOR_LABEL && it.none(Char::isISOControl) }
 
 private fun String.sanitizedEvidence(): String = map { if (it.isISOControl()) ' ' else it }
 	.joinToString("")

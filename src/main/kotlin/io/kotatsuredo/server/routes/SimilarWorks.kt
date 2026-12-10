@@ -148,4 +148,7 @@ internal fun SimilarWork.toDto(genres: List<String>, sources: List<WorkSource>) 
 			coverUrl = it.coverUrl,
 		)
 	},
+	reasons = reasons,
+	relation = relation,
+	creators = creators,
 )

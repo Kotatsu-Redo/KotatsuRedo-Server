@@ -78,6 +78,8 @@ services:
       # Duplicate-works sweep controls: bounded memory + crash guard, tunable without a rebuild.
       DEDUPE_SWEEP_ENABLED: ${DEDUPE_SWEEP_ENABLED:-true}
       DEDUPE_MAX_MERGES_PER_RUN: ${DEDUPE_MAX_MERGES_PER_RUN:-500}
+      # Optional batched AniList GraphQL enrichment for community recs & ranked tags.
+      ANILIST_ENRICHMENT_ENABLED: ${ANILIST_ENRICHMENT_ENABLED:-true}
       # The first-moderator bootstrap. Empty by default and empty is the same as unset, because
       # Config trims blanks - so an unclaimed panel needs these set, and a claimed one does not care.
       MOD_BOOTSTRAP_USERNAME: ${MOD_BOOTSTRAP_USERNAME:-}

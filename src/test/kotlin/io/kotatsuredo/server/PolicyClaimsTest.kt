@@ -97,6 +97,15 @@ class PolicyClaimsTest {
 		val coRead = columns().filter { it.first == "work_coread" }.map { it.second }.toSet()
 		assertTrue(coRead.isNotEmpty(), "work_coread is gone - check legal/PRIVACY.md")
 		assertEquals(setOf("work_a", "work_b", "readers", "refreshed_at"), coRead, "work_coread gained a column")
+
+		val neighbors = columns().filter { it.first == "work_coread_neighbor" }.map { it.second }.toSet()
+		assertTrue(neighbors.isNotEmpty(), "work_coread_neighbor is gone - check legal/PRIVACY.md")
+		assertEquals(
+			setOf("work_id", "other_work_id", "readers", "score", "refreshed_at"),
+			neighbors,
+			"work_coread_neighbor gained a column",
+		)
+		assertEquals(10, io.kotatsuredo.server.works.WorkRepository.CO_READ_MIN_READERS)
 	}
 
 	/**
@@ -115,7 +124,7 @@ class PolicyClaimsTest {
 				FROM information_schema.referential_constraints rc
 				JOIN information_schema.key_column_usage k ON k.constraint_name = rc.constraint_name
 				WHERE k.column_name = 'user_id'
-				  AND k.table_name IN ('work_alias_observation', 'work_genre_observation')
+				  AND k.table_name IN ('work_alias_observation', 'work_genre_observation', 'work_creator_observation')
 				""".trimIndent(),
 			).use { statement ->
 				statement.executeQuery().use { rows ->
@@ -124,7 +133,11 @@ class PolicyClaimsTest {
 			}
 		}
 		assertEquals(
-			mapOf("work_alias_observation" to "CASCADE", "work_genre_observation" to "CASCADE"),
+			mapOf(
+				"work_alias_observation" to "CASCADE",
+				"work_genre_observation" to "CASCADE",
+				"work_creator_observation" to "CASCADE",
+			),
 			rules,
 		)
 	}
