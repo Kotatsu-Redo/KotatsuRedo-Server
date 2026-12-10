@@ -23,9 +23,31 @@ data class CatalogueRecord(
 	val genres: List<String> = emptyList(),
 	/** Cross-title recommendations reported by the catalogue (e.g. MangaUpdates user/category recs). */
 	val recommendations: List<CatalogueRecommendation> = emptyList(),
+	/** Granular trope/theme tags with normalized weights (e.g. MangaUpdates categories, MangaDex themes). */
+	val tags: List<CatalogueTag> = emptyList(),
+	/** Normalized creator keys (authors/artists) for same-creator matching and de-crowding. */
+	val creators: List<CatalogueCreator> = emptyList(),
+	/** Normalized magazine/serialization keys for editorial taste matching. */
+	val publications: List<String> = emptyList(),
 )
 
-data class CatalogueRelation(val type: String, val targetTitle: String?, val targetId: String?)
+data class CatalogueRelation(
+	val type: String,
+	val targetTitle: String?,
+	val targetId: String?,
+	val targetProvider: String? = null,
+)
+
+data class CatalogueTag(
+	val tag: String,
+	val weight: Double,
+	val origin: String,
+)
+
+data class CatalogueCreator(
+	val key: String,
+	val role: String,
+)
 
 data class CatalogueRecommendation(
 	val targetProvider: String,

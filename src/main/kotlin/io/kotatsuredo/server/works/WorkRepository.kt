@@ -1,6 +1,9 @@
 package io.kotatsuredo.server.works
 
+import io.kotatsuredo.server.catalogue.CatalogueCreator
 import io.kotatsuredo.server.catalogue.CatalogueRecommendation
+import io.kotatsuredo.server.catalogue.CatalogueRelation
+import io.kotatsuredo.server.catalogue.CatalogueTag
 import io.kotatsuredo.server.comments.CommentState
 import io.kotatsuredo.server.db.withBackgroundLimits
 import java.sql.Connection
@@ -1344,9 +1347,11 @@ class WorkRepository(internal val dataSource: DataSource) : DedupeRunGuard {
 	fun similarTo(workId: Long, limit: Int = MAX_SIMILAR): List<SimilarWork> =
 		dataSource.connection.use { connection ->
 			val byGenre = genreCandidates(connection, workId, limit * SIMILAR_RESCORE_POOL)
+			val byTag = tagCandidates(connection, workId, limit * TAG_RESCORE_POOL)
 			val coRead = coReadersOf(connection, workId)
 			val catalogueRecs = catalogueRecommendationsOf(connection, workId)
-			val extraIds = (coRead.keys + catalogueRecs.keys) - byGenre.keys
+			val sameCreators = sameCreatorWorksOf(connection, workId)
+			val extraIds = (coRead.keys + catalogueRecs.keys + byTag.keys + sameCreators) - byGenre.keys
 			val candidates = byGenre + candidateWorks(connection, workId, extraIds)
 			if (candidates.isEmpty()) {
 				return@use emptyList()
@@ -1355,25 +1360,37 @@ class WorkRepository(internal val dataSource: DataSource) : DedupeRunGuard {
 			val readers = readersOf(connection, candidates.keys + workId)
 			val (globalMean, bayesian) = qualityOf(connection, candidates.keys)
 			val passers = passersOf(connection, candidates.keys)
-			val ownYear = yearOf(connection, workId)
-			val bestGenre = byGenre.values.maxOfOrNull { it.score }?.takeIf { it > 0.0 } ?: 1.0
+			val (ownYear, ownContentType) = seedMetadataOf(connection, workId)
+			val samePublications = samePublicationWorksOf(connection, workId, candidates.keys)
+			val relatedWorks = relatedWorksOf(connection, workId)
 			val ownReaders = readers[workId] ?: 0
 
-			candidates.values
+			val scored = candidates.values
 				.map { candidate ->
-					val coreaders = coRead[candidate.workId] ?: 0
+					val coReadEntry = coRead[candidate.workId]
 					val theirReaders = readers[candidate.workId] ?: 0
-					val cosine = if (coreaders > 0 && ownReaders > 0 && theirReaders > 0) {
-						(coreaders / sqrt(ownReaders.toDouble() * theirReaders)).coerceAtMost(1.0)
-					} else {
-						0.0
+					val coReadSignal = when {
+						coReadEntry == null -> 0.0
+						coReadEntry.precomputedScore != null -> coReadEntry.precomputedScore
+						coReadEntry.readers > 0 && ownReaders > 0 && theirReaders > 0 -> {
+							// Fallback when work_coread_neighbor has not been rebuilt yet: shrunk cosine.
+							val shrink = coReadEntry.readers / (coReadEntry.readers + CO_READ_SHRINKAGE)
+							(shrink * coReadEntry.readers / sqrt(ownReaders.toDouble() * theirReaders)).coerceAtMost(1.0)
+						}
+						else -> 0.0
 					}
+					val catRec = catalogueRecs[candidate.workId] ?: 0.0
+					val tagSim = byTag[candidate.workId] ?: 0.0
 					candidate.copy(
 						score = similarityScore(
 							genre = candidate.score,
-							bestGenre = bestGenre,
-							coReadCosine = cosine,
-							catalogueRec = catalogueRecs[candidate.workId] ?: 0.0,
+							bestGenre = 1.0,
+							coReadCosine = coReadSignal,
+							catalogueRec = catRec,
+							tagScore = tagSim,
+							sameCreator = candidate.workId in sameCreators,
+							samePublication = candidate.workId in samePublications,
+							crossFormat = isCrossFormat(ownContentType, candidate.contentType),
 							bayesian = bayesian[candidate.workId],
 							globalMean = globalMean,
 							readers = theirReaders,
@@ -1384,10 +1401,17 @@ class WorkRepository(internal val dataSource: DataSource) : DedupeRunGuard {
 					)
 				}
 				.sortedWith(compareByDescending<SimilarWork> { it.score }.thenByDescending { it.sharedGenres }.thenBy { it.workId })
-				.take(limit)
+
+			val pool = scored.take((limit * 3).coerceAtLeast(limit))
+			val creatorsByWork = creatorsOfAll(connection, pool.map { it.workId })
+			diversifySimilar(pool, creatorsByWork, relatedWorks, limit)
 		}
 
-	/** Works sharing enough of this one's rarest genres, by genre score alone. */
+	/**
+	 * Works sharing enough of this one's rarest genres, scored by Global-IDF Weighted Cosine in `(0, 1]`.
+	 * Using corpus-wide genre frequencies keeps scores calibrated across seed works for client-side
+	 * multi-seed blending while still penalizing over-tagged works.
+	 */
 	private fun genreCandidates(connection: Connection, workId: Long, limit: Int): Map<Long, SimilarWork> =
 		connection.prepareStatement(
 			"""
@@ -1395,13 +1419,24 @@ class WorkRepository(internal val dataSource: DataSource) : DedupeRunGuard {
 			seed AS (
 				SELECT nsfw OR EXISTS (SELECT 1 FROM target WHERE genre = 'adult') AS adult FROM work WHERE id = ?
 			),
-			stats AS (
-				SELECT g.genre, count(*)::float8 AS works
-				FROM work_genre g JOIN target t ON t.genre = g.genre
-				GROUP BY g.genre
+			genre_df AS (
+				SELECT genre, count(*)::float8 AS works FROM work_genre GROUP BY genre
 			),
-			commonest AS (SELECT max(works) AS works FROM stats),
-			rare AS (SELECT genre FROM stats ORDER BY works LIMIT $SIMILAR_SEED_GENRES),
+			corpus AS (
+				SELECT greatest(sum(works) / 3.0, max(works), 1.0) AS total_works FROM genre_df
+			),
+			stats AS (
+				SELECT genre, works, ln(1.0 + (SELECT total_works FROM corpus) / works) AS idf
+				FROM genre_df
+			),
+			target_stats AS (
+				SELECT s.genre, s.works, s.idf
+				FROM target t JOIN stats s ON s.genre = t.genre
+			),
+			target_norm AS (
+				SELECT sqrt(sum(idf * idf)) AS norm FROM target_stats
+			),
+			rare AS (SELECT genre FROM target_stats ORDER BY works LIMIT $SIMILAR_SEED_GENRES),
 			-- Those with the most of them first. Which ones made the cut used to be up to the plan, and most of a
 			-- common genre shares nothing else with this work, which left too few to score on a big catalogue.
 			candidates AS (
@@ -1414,14 +1449,15 @@ class WorkRepository(internal val dataSource: DataSource) : DedupeRunGuard {
 			),
 			scored AS (
 				SELECT c.work_id,
-				       sum(ln(1 + (SELECT works FROM commonest) / s.works)) *
-				         sqrt(count(s.genre)::float8 / count(*)) AS score,
-				       count(s.genre) AS shared
+				       (sum(CASE WHEN ts.genre IS NOT NULL THEN ts.idf * ts.idf ELSE 0.0 END) /
+				         NULLIF((SELECT norm FROM target_norm) * sqrt(sum(s.idf * s.idf)), 0.0)) AS score,
+				       count(ts.genre) AS shared
 				FROM candidates c
 				JOIN work_genre wg ON wg.work_id = c.work_id
-				LEFT JOIN stats s ON s.genre = wg.genre
+				JOIN stats s ON s.genre = wg.genre
+				LEFT JOIN target_stats ts ON ts.genre = wg.genre
 				GROUP BY c.work_id
-				HAVING count(s.genre) >= $SIMILAR_SHARED_REQUIRED
+				HAVING count(ts.genre) >= $SIMILAR_SHARED_REQUIRED
 			)
 			SELECT w.id, w.canonical_title, w.year, w.content_type, w.nsfw, scored.score, scored.shared
 			FROM scored
@@ -1441,8 +1477,111 @@ class WorkRepository(internal val dataSource: DataSource) : DedupeRunGuard {
 		}
 
 	/**
-	 * The co-read neighbours that did not come in by genre, with whatever genre score they do have.
-	 * The same rules as [genreCandidates] otherwise: a work still its own, of the same kind.
+	 * Candidates discovered via granular curated tags (`work_tag`: MangaUpdates categories, MangaDex
+	 * themes, AniList tags), scored by IDF-weighted cosine in `(0, 1]`.
+	 */
+	private fun tagCandidates(connection: Connection, workId: Long, limit: Int): Map<Long, Double> = runCatching {
+		connection.prepareStatement(
+			"""
+			WITH target_tags AS (
+				SELECT tag, weight::float8 AS weight
+				FROM work_tag
+				WHERE work_id = ?
+				ORDER BY weight DESC, tag
+				LIMIT $TAG_SEED_LIMIT
+			),
+			tag_df AS (
+				SELECT wt.tag, count(*)::float8 AS df
+				FROM work_tag wt
+				JOIN target_tags tt ON tt.tag = wt.tag
+				GROUP BY wt.tag
+			),
+			corpus AS (
+				SELECT greatest(
+					(SELECT greatest(reltuples, 0)::float8 FROM pg_class WHERE oid = 'work'::regclass),
+					coalesce((SELECT max(df) FROM tag_df), 1.0),
+					1.0
+				) AS total_works
+			),
+			target_weighted AS (
+				SELECT tt.tag,
+				       tt.weight * ln(1.0 + (SELECT total_works FROM corpus) / df.df) AS w_idf,
+				       ln(1.0 + (SELECT total_works FROM corpus) / df.df) AS idf
+				FROM target_tags tt
+				JOIN tag_df df ON df.tag = tt.tag
+			),
+			target_stats AS (
+				SELECT sqrt(sum(w_idf * w_idf)) AS norm,
+				       avg(idf * idf) AS avg_idf_sq
+				FROM target_weighted
+			),
+			seed_tags AS (
+				SELECT tag FROM target_weighted ORDER BY w_idf DESC LIMIT $TAG_RETRIEVAL_SEEDS
+			),
+			candidates AS (
+				SELECT wt.work_id
+				FROM work_tag wt JOIN seed_tags st ON st.tag = wt.tag
+				WHERE wt.work_id <> ?
+				GROUP BY wt.work_id
+				HAVING count(*) >= $TAG_SHARED_REQUIRED
+				ORDER BY count(*) DESC, wt.work_id
+				LIMIT $TAG_CANDIDATES
+			),
+			target AS (SELECT genre FROM work_genre WHERE work_id = ?),
+			seed AS (
+				SELECT nsfw OR EXISTS (SELECT 1 FROM target WHERE genre = 'adult') AS adult FROM work WHERE id = ?
+			),
+			scored AS (
+				SELECT c.work_id,
+				       sum(CASE WHEN tw.tag IS NOT NULL THEN tw.w_idf * wt.weight::float8 * tw.idf ELSE 0.0 END) /
+				         NULLIF(
+				           (SELECT norm FROM target_stats) *
+				             sqrt(sum(
+				               CASE WHEN tw.tag IS NOT NULL
+				                 THEN (wt.weight::float8 * tw.idf) * (wt.weight::float8 * tw.idf)
+				                 ELSE (wt.weight::float8 * wt.weight::float8) * (SELECT avg_idf_sq FROM target_stats)
+				               END
+				             )),
+				           0.0
+				         ) AS score
+				FROM candidates c
+				JOIN work_tag wt ON wt.work_id = c.work_id
+				LEFT JOIN target_weighted tw ON tw.tag = wt.tag
+				GROUP BY c.work_id
+				HAVING count(tw.tag) >= $TAG_SHARED_REQUIRED
+			)
+			SELECT w.id, scored.score
+			FROM scored
+			JOIN work w ON w.id = scored.work_id AND w.merged_into IS NULL
+			WHERE scored.score > 0 AND ($COMPATIBLE_COMIC_TYPE) AND $SUITED_TO_SEED
+			ORDER BY scored.score DESC, w.id
+			LIMIT ?
+			""".trimIndent(),
+		).use { statement ->
+			statement.setLong(1, workId)
+			statement.setLong(2, workId)
+			statement.setLong(3, workId)
+			statement.setLong(4, workId)
+			statement.setLong(5, workId)
+			statement.setLong(6, workId)
+			statement.setLong(7, workId)
+			statement.setInt(8, limit)
+			statement.executeQuery().use { rows ->
+				val result = LinkedHashMap<Long, Double>()
+				while (rows.next()) result[rows.getLong(1)] = rows.getDouble(2).coerceIn(0.0, 1.0)
+				result
+			}
+		}
+	}.getOrElse { error ->
+		log.warn("Could not look up tag candidates for work {}; answering without them", workId, error)
+		emptyMap()
+	}
+
+	/**
+	 * Candidates from co-reading, catalogue recommendations, tags, or creators that did not come in
+	 * through [genreCandidates], scored with the same Global-IDF Weighted Cosine for whatever genres
+	 * they do share. Allows cross-comic matches (`manga` <-> `manhwa` <-> `manhua`) while keeping
+	 * NSFW/adult and novel/hentai boundaries strict.
 	 */
 	private fun candidateWorks(connection: Connection, workId: Long, ids: Collection<Long>): Map<Long, SimilarWork> {
 		if (ids.isEmpty()) return emptyMap()
@@ -1452,18 +1591,31 @@ class WorkRepository(internal val dataSource: DataSource) : DedupeRunGuard {
 			seed AS (
 				SELECT nsfw OR EXISTS (SELECT 1 FROM target WHERE genre = 'adult') AS adult FROM work WHERE id = ?
 			),
-			stats AS (
-				SELECT g.genre, count(*)::float8 AS works
-				FROM work_genre g JOIN target t ON t.genre = g.genre
-				GROUP BY g.genre
+			genre_df AS (
+				SELECT genre, count(*)::float8 AS works FROM work_genre GROUP BY genre
 			),
-			commonest AS (SELECT max(works) AS works FROM stats),
+			corpus AS (
+				SELECT greatest(sum(works) / 3.0, max(works), 1.0) AS total_works FROM genre_df
+			),
+			stats AS (
+				SELECT genre, works, ln(1.0 + (SELECT total_works FROM corpus) / works) AS idf
+				FROM genre_df
+			),
+			target_stats AS (
+				SELECT s.genre, s.works, s.idf
+				FROM target t JOIN stats s ON s.genre = t.genre
+			),
+			target_norm AS (
+				SELECT sqrt(sum(idf * idf)) AS norm FROM target_stats
+			),
 			scored AS (
 				SELECT wg.work_id,
-				       sum(ln(1 + (SELECT works FROM commonest) / s.works)) *
-				         sqrt(count(s.genre)::float8 / count(*)) AS score,
-				       count(s.genre) AS shared
-				FROM work_genre wg LEFT JOIN stats s ON s.genre = wg.genre
+				       (sum(CASE WHEN ts.genre IS NOT NULL THEN ts.idf * ts.idf ELSE 0.0 END) /
+				         NULLIF((SELECT norm FROM target_norm) * sqrt(sum(s.idf * s.idf)), 0.0)) AS score,
+				       count(ts.genre) AS shared
+				FROM work_genre wg
+				JOIN stats s ON s.genre = wg.genre
+				LEFT JOIN target_stats ts ON ts.genre = wg.genre
 				WHERE wg.work_id = ANY(?)
 				GROUP BY wg.work_id
 			)
@@ -1472,7 +1624,7 @@ class WorkRepository(internal val dataSource: DataSource) : DedupeRunGuard {
 			FROM work w
 			LEFT JOIN scored ON scored.work_id = w.id
 			WHERE w.id = ANY(?) AND w.id <> ? AND w.merged_into IS NULL
-			  AND ($SAME_CONTENT_TYPE) AND $SUITED_TO_SEED
+			  AND ($COMPATIBLE_COMIC_TYPE) AND $SUITED_TO_SEED
 			""".trimIndent(),
 		).use { statement ->
 			val array = connection.createArrayOf("bigint", ids.toTypedArray())
@@ -1483,6 +1635,7 @@ class WorkRepository(internal val dataSource: DataSource) : DedupeRunGuard {
 			statement.setLong(5, workId)
 			statement.setLong(6, workId)
 			statement.setLong(7, workId)
+			statement.setLong(8, workId)
 			statement.executeQuery().use { rows -> rows.readSimilar(coReadOnly = true) }
 		}
 	}
@@ -1506,9 +1659,38 @@ class WorkRepository(internal val dataSource: DataSource) : DedupeRunGuard {
 		return result
 	}
 
-	/** This work's strongest co-read neighbours: other work id to accounts that opened both. */
-	private fun coReadersOf(connection: Connection, workId: Long): Map<Long, Int> =
-		connection.prepareStatement(
+	private data class CoReadNeighbour(val readers: Int, val precomputedScore: Double?)
+
+	/**
+	 * This work's strongest co-read neighbours. Reads pre-ranked Shrunk IUF-RP3beta rows from
+	 * `work_coread_neighbor` (indexed by `score DESC`, avoiding raw-count blockbuster truncation),
+	 * and falls back gracefully to `work_coread` before the first rebuild after migration.
+	 */
+	private fun coReadersOf(connection: Connection, workId: Long): Map<Long, CoReadNeighbour> {
+		val ranked = runCatching {
+			connection.prepareStatement(
+				"""
+				SELECT other_work_id, readers, score
+				FROM work_coread_neighbor
+				WHERE work_id = ?
+				ORDER BY score DESC, other_work_id
+				LIMIT ?
+				""".trimIndent(),
+			).use { statement ->
+				statement.setLong(1, workId)
+				statement.setInt(2, CO_READ_NEIGHBOURS)
+				statement.executeQuery().use { rows ->
+					val result = LinkedHashMap<Long, CoReadNeighbour>()
+					while (rows.next()) {
+						result[rows.getLong(1)] = CoReadNeighbour(rows.getInt(2), rows.getDouble(3))
+					}
+					result
+				}
+			}
+		}.getOrNull()
+		if (!ranked.isNullOrEmpty()) return ranked
+
+		return connection.prepareStatement(
 			"""
 			SELECT work_b AS other, readers FROM work_coread WHERE work_a = ?
 			UNION ALL
@@ -1521,29 +1703,30 @@ class WorkRepository(internal val dataSource: DataSource) : DedupeRunGuard {
 			statement.setLong(2, workId)
 			statement.setInt(3, CO_READ_NEIGHBOURS)
 			statement.executeQuery().use { rows ->
-				val result = LinkedHashMap<Long, Int>()
-				while (rows.next()) result[rows.getLong(1)] = rows.getInt(2)
+				val result = LinkedHashMap<Long, CoReadNeighbour>()
+				while (rows.next()) result[rows.getLong(1)] = CoReadNeighbour(rows.getInt(2), null)
 				result
 			}
 		}
+	}
 
 	/**
-	 * Cross-title recommendations from external catalogues (e.g. MangaUpdates user and category
-	 * recommendations), resolved to active works via `work_external_id`. Returns a normalized
-	 * strength in `(0.0, 1.0]` per candidate work id, strongest first.
+	 * Cross-title recommendations from external catalogues (MangaUpdates, AniList, etc.), resolved to
+	 * active works via `work_external_id`. Combines distinct `(provider, direction)` channels with
+	 * noisy-OR consensus so independent catalogues agreeing on a recommendation lift it smoothly.
 	 */
 	private fun catalogueRecommendationsOf(connection: Connection, workId: Long): Map<Long, Double> = runCatching {
-		val scores = HashMap<Long, Double>()
+		val byChannel = HashMap<Long, MutableMap<Pair<String, Boolean>, Double>>()
 		connection.prepareStatement(
 			"""
-			SELECT e.work_id, r.kind, r.weight, TRUE AS outgoing
+			SELECT e.work_id, r.target_provider, r.kind, r.weight, TRUE AS outgoing
 			FROM work_catalogue_recommendation r
 			JOIN work_external_id e
 			  ON e.provider = r.target_provider AND e.external_id = r.target_external_id
 			JOIN work w ON w.id = e.work_id AND w.merged_into IS NULL
 			WHERE r.work_id = ? AND e.work_id <> ?
 			UNION ALL
-			SELECT r.work_id, r.kind, r.weight, FALSE AS outgoing
+			SELECT r.work_id, r.target_provider, r.kind, r.weight, FALSE AS outgoing
 			FROM work_external_id own
 			JOIN work_catalogue_recommendation r
 			  ON r.target_provider = own.provider AND r.target_external_id = own.external_id
@@ -1558,13 +1741,23 @@ class WorkRepository(internal val dataSource: DataSource) : DedupeRunGuard {
 			statement.executeQuery().use { rows ->
 				while (rows.next()) {
 					val targetId = rows.getLong(1)
-					val kind = rows.getString(2)
-					val weight = rows.getInt(3)
-					val outgoing = rows.getBoolean(4)
-					val strength = catalogueRecommendationStrength(kind, weight, outgoing)
-					if (strength > (scores[targetId] ?: 0.0)) scores[targetId] = strength
+					val provider = rows.getString(2)
+					val kind = rows.getString(3)
+					val weight = rows.getInt(4)
+					val outgoing = rows.getBoolean(5)
+					val strength = catalogueRecommendationStrength(kind, weight, outgoing, provider)
+					if (strength > 0.0) {
+						val channels = byChannel.getOrPut(targetId) { HashMap() }
+						val channelKey = provider to outgoing
+						if (strength > (channels[channelKey] ?: 0.0)) channels[channelKey] = strength
+					}
 				}
 			}
+		}
+		val scores = byChannel.mapValues { (_, channels) ->
+			var remaining = 1.0
+			channels.values.forEach { s -> remaining *= (1.0 - s.coerceIn(0.0, 1.0)) }
+			(1.0 - remaining).coerceIn(0.0, 1.0)
 		}
 		scores.entries
 			.sortedWith(compareByDescending<Map.Entry<Long, Double>> { it.value }.thenBy { it.key })
@@ -1573,6 +1766,193 @@ class WorkRepository(internal val dataSource: DataSource) : DedupeRunGuard {
 	}.getOrElse { error ->
 		log.warn("Could not look up catalogue recommendations for work {}; answering without them", workId, error)
 		emptyMap()
+	}
+
+	/** Active works sharing an author or artist with [workId]. */
+	private fun sameCreatorWorksOf(connection: Connection, workId: Long): Set<Long> = runCatching {
+		connection.prepareStatement(
+			"""
+			SELECT DISTINCT other.work_id
+			FROM work_creator own
+			JOIN work_creator other ON other.creator_key = own.creator_key AND other.work_id <> own.work_id
+			JOIN work w ON w.id = other.work_id AND w.merged_into IS NULL
+			WHERE own.work_id = ?
+			ORDER BY other.work_id
+			LIMIT $SAME_CREATOR_NEIGHBOURS
+			""".trimIndent(),
+		).use { statement ->
+			statement.setLong(1, workId)
+			statement.executeQuery().use { rows ->
+				buildSet { while (rows.next()) add(rows.getLong(1)) }
+			}
+		}
+	}.getOrElse { error ->
+		log.warn("Could not look up same-creator works for {}; answering without them", workId, error)
+		emptySet()
+	}
+
+	/** Candidates that share a magazine / serialization with [workId]. */
+	private fun samePublicationWorksOf(connection: Connection, workId: Long, candidateIds: Collection<Long>): Set<Long> {
+		if (candidateIds.isEmpty()) return emptySet()
+		return runCatching {
+			connection.prepareStatement(
+				"""
+				SELECT DISTINCT other.work_id
+				FROM work_publication own
+				JOIN work_publication other
+				  ON other.publication_key = own.publication_key
+				 AND other.work_id = ANY(?)
+				WHERE own.work_id = ?
+				""".trimIndent(),
+			).use { statement ->
+				statement.setArray(1, connection.createArrayOf("bigint", candidateIds.toTypedArray()))
+				statement.setLong(2, workId)
+				statement.executeQuery().use { rows ->
+					buildSet { while (rows.next()) add(rows.getLong(1)) }
+				}
+			}
+		}.getOrElse { error ->
+			log.warn("Could not look up same-publication works for {}; answering without them", workId, error)
+			emptySet()
+		}
+	}
+
+	/** Directly related works (sequels, prequels, side stories, spin-offs), used for franchise de-crowding. */
+	private fun relatedWorksOf(connection: Connection, workId: Long): Set<Long> = runCatching {
+		connection.prepareStatement(
+			"""
+			SELECT to_work FROM work_relation WHERE from_work = ?
+			UNION
+			SELECT from_work FROM work_relation WHERE to_work = ?
+			""".trimIndent(),
+		).use { statement ->
+			statement.setLong(1, workId)
+			statement.setLong(2, workId)
+			statement.executeQuery().use { rows ->
+				buildSet { while (rows.next()) add(rows.getLong(1)) }
+			}
+		}
+	}.getOrElse { emptySet() }
+
+	/** Creator keys per candidate work, used to prevent one prolific author from flooding the top slots. */
+	private fun creatorsOfAll(connection: Connection, workIds: Collection<Long>): Map<Long, Set<String>> {
+		if (workIds.isEmpty()) return emptyMap()
+		return runCatching {
+			connection.prepareStatement(
+				"SELECT work_id, creator_key FROM work_creator WHERE work_id = ANY(?)",
+			).use { statement ->
+				statement.setArray(1, connection.createArrayOf("bigint", workIds.toTypedArray()))
+				statement.executeQuery().use { rows ->
+					val result = HashMap<Long, MutableSet<String>>()
+					while (rows.next()) {
+						result.getOrPut(rows.getLong(1)) { HashSet() }.add(rows.getString(2))
+					}
+					result
+				}
+			}
+		}.getOrElse { emptyMap() }
+	}
+
+	/** Stores granular curated tags (MangaUpdates categories, MangaDex themes, AniList tags). */
+	fun applyCatalogueTags(workId: Long, tags: Collection<CatalogueTag>) {
+		val clean = tags.filter { it.tag.isNotBlank() && it.weight > 0.0 }
+		if (clean.isEmpty()) return
+		dataSource.connection.use { connection ->
+			connection.prepareStatement(
+				"""
+				INSERT INTO work_tag (work_id, tag, weight, origin)
+				VALUES (?, ?, ?, ?)
+				ON CONFLICT (work_id, tag) DO UPDATE
+				SET weight = GREATEST(work_tag.weight, EXCLUDED.weight),
+				    updated_at = now()
+				""".trimIndent(),
+			).use { statement ->
+				clean.forEach { tag ->
+					statement.setLong(1, workId)
+					statement.setString(2, tag.tag)
+					statement.setFloat(3, tag.weight.toFloat())
+					statement.setString(4, tag.origin)
+					statement.addBatch()
+				}
+				statement.executeBatch()
+			}
+		}
+	}
+
+	/** Stores normalized creator keys (authors/artists) for [workId]. */
+	fun applyCatalogueCreators(workId: Long, creators: Collection<CatalogueCreator>) {
+		val clean = creators.filter { it.key.isNotBlank() && it.role.isNotBlank() }
+		if (clean.isEmpty()) return
+		dataSource.connection.use { connection ->
+			connection.prepareStatement(
+				"""
+				INSERT INTO work_creator (work_id, creator_key, role)
+				VALUES (?, ?, ?)
+				ON CONFLICT (work_id, creator_key, role) DO NOTHING
+				""".trimIndent(),
+			).use { statement ->
+				clean.forEach { creator ->
+					statement.setLong(1, workId)
+					statement.setString(2, creator.key)
+					statement.setString(3, creator.role)
+					statement.addBatch()
+				}
+				statement.executeBatch()
+			}
+		}
+	}
+
+	/** Stores normalized magazine / serialization keys for [workId]. */
+	fun applyCataloguePublications(workId: Long, publications: Collection<String>) {
+		val clean = publications.filter { it.isNotBlank() }.distinct()
+		if (clean.isEmpty()) return
+		dataSource.connection.use { connection ->
+			connection.prepareStatement(
+				"""
+				INSERT INTO work_publication (work_id, publication_key)
+				VALUES (?, ?)
+				ON CONFLICT (work_id, publication_key) DO NOTHING
+				""".trimIndent(),
+			).use { statement ->
+				clean.forEach { pub ->
+					statement.setLong(1, workId)
+					statement.setString(2, pub)
+					statement.addBatch()
+				}
+				statement.executeBatch()
+			}
+		}
+	}
+
+	/**
+	 * Links curated story relations (`sequel`, `prequel`, `side_story`, `alternative_version`) to
+	 * active target works already carrying the referenced external id.
+	 */
+	fun applyCatalogueRelations(workId: Long, relations: Collection<CatalogueRelation>) {
+		val clean = relations.filter { !it.targetProvider.isNullOrBlank() && !it.targetId.isNullOrBlank() && it.type.isNotBlank() }
+		if (clean.isEmpty()) return
+		dataSource.connection.use { connection ->
+			connection.prepareStatement(
+				"""
+				INSERT INTO work_relation (from_work, to_work, type)
+				SELECT ?, e.work_id, ?
+				FROM work_external_id e
+				JOIN work w ON w.id = e.work_id AND w.merged_into IS NULL
+				WHERE e.provider = ? AND e.external_id = ? AND e.work_id <> ?
+				ON CONFLICT DO NOTHING
+				""".trimIndent(),
+			).use { statement ->
+				clean.forEach { rel ->
+					statement.setLong(1, workId)
+					statement.setString(2, rel.type)
+					statement.setString(3, rel.targetProvider)
+					statement.setString(4, rel.targetId)
+					statement.setLong(5, workId)
+					statement.addBatch()
+				}
+				statement.executeBatch()
+			}
+		}
 	}
 
 	/**
@@ -1704,11 +2084,16 @@ class WorkRepository(internal val dataSource: DataSource) : DedupeRunGuard {
 		return globalMean to bayesian
 	}
 
-	private fun yearOf(connection: Connection, workId: Long): Int? =
-		connection.prepareStatement("SELECT year FROM work WHERE id = ?").use { statement ->
+	private fun seedMetadataOf(connection: Connection, workId: Long): Pair<Int?, String?> =
+		connection.prepareStatement("SELECT year, content_type FROM work WHERE id = ?").use { statement ->
 			statement.setLong(1, workId)
 			statement.executeQuery().use { rows ->
-				if (rows.next()) rows.getInt(1).takeUnless { rows.wasNull() } else null
+				if (rows.next()) {
+					val year = rows.getInt(1).takeUnless { rows.wasNull() }
+					year to rows.getString(2)
+				} else {
+					null to null
+				}
 			}
 		}
 
@@ -1735,17 +2120,24 @@ class WorkRepository(internal val dataSource: DataSource) : DedupeRunGuard {
 		minReaders: Int = CO_READ_MIN_READERS,
 	): CoReadRefresh = dataSource.connection.use { connection ->
 		require(perAccountCap > 1 && minReaders > 1)
-		connection.autoCommit = false
-		try {
+		connection.withBackgroundLimits {
 			val buckets = accountBuckets(connection)
 			connection.createStatement().use { statement ->
-				statement.execute("CREATE TEMP TABLE coread_recent (user_id TEXT NOT NULL, work_id BIGINT NOT NULL) ON COMMIT DROP")
+				statement.execute(
+					"CREATE TEMP TABLE coread_recent (" +
+						"user_id TEXT NOT NULL, work_id BIGINT NOT NULL, " +
+						"last_seen TIMESTAMPTZ NOT NULL, liked BOOLEAN NOT NULL" +
+						") ON COMMIT DROP",
+				)
 			}
 			connection.prepareStatement(
 				"""
-				INSERT INTO coread_recent (user_id, work_id)
-				SELECT user_id, work_id FROM (
-					SELECT observation.user_id, observation.work_id,
+				INSERT INTO coread_recent (user_id, work_id, last_seen, liked)
+				SELECT user_id, work_id, last_seen, liked FROM (
+					SELECT observation.user_id,
+					       observation.work_id,
+					       max(observation.updated_at) AS last_seen,
+					       coalesce(max(r.value) >= $CO_READ_POSITIVE_RATING, FALSE) AS liked,
 					       row_number() OVER (
 					         PARTITION BY observation.user_id
 					         ORDER BY max(observation.updated_at) DESC, observation.work_id
@@ -1753,13 +2145,15 @@ class WorkRepository(internal val dataSource: DataSource) : DedupeRunGuard {
 					FROM work_alias_observation observation
 					JOIN app_user account ON account.id = observation.user_id
 					JOIN work w ON w.id = observation.work_id AND w.merged_into IS NULL
+					LEFT JOIN rating r ON r.user_id = observation.user_id AND r.work_id = observation.work_id
 					WHERE NOT account.is_banned AND NOT account.is_shadowbanned
-					  -- A work the account said it was not interested in is not something it read together
-					  -- with the rest.
+					  -- A work the account said it was not interested in, or rated poorly (<= 2 stars),
+					  -- is not something it enjoyed reading together with the rest.
 					  AND NOT EXISTS (
 					    SELECT 1 FROM work_pass pass
 					    WHERE pass.user_id = observation.user_id AND pass.work_id = observation.work_id
 					  )
+					  AND (r.value IS NULL OR r.value > $CO_READ_NEGATIVE_RATING_MAX)
 					  AND ((hashtext(observation.user_id)::bigint % ?) + ?) % ? = ?
 					GROUP BY observation.user_id, observation.work_id
 				) ranked
@@ -1776,34 +2170,103 @@ class WorkRepository(internal val dataSource: DataSource) : DedupeRunGuard {
 				}
 			}
 			connection.createStatement().use { statement ->
-				statement.execute("CREATE INDEX ON coread_recent (user_id, work_id)")
-				statement.execute("ANALYZE coread_recent")
-				statement.execute("CREATE TEMP TABLE coread_pairs (work_a BIGINT, work_b BIGINT, readers INTEGER) ON COMMIT DROP")
+				// Inverse User Frequency (IUF): heavy readers opening 200 works contribute less per pair
+				// than focused readers opening 8 works, curbing power-user noise.
+				statement.execute(
+					"CREATE TEMP TABLE coread_user_weight (" +
+						"user_id TEXT PRIMARY KEY, inv_deg DOUBLE PRECISION NOT NULL" +
+						") ON COMMIT DROP",
+				)
+				statement.execute(
+					"INSERT INTO coread_user_weight (user_id, inv_deg) " +
+						"SELECT user_id, 1.0 / power(count(*)::float8, $CO_READ_USER_ALPHA) " +
+						"FROM coread_recent GROUP BY user_id",
+				)
+				statement.execute(
+					"CREATE TEMP TABLE coread_work_weight (" +
+						"work_id BIGINT PRIMARY KEY, readers INTEGER NOT NULL, total_weight DOUBLE PRECISION NOT NULL" +
+						") ON COMMIT DROP",
+				)
+				statement.execute(
+					"INSERT INTO coread_work_weight (work_id, readers, total_weight) " +
+						"SELECT r.work_id, count(*)::int, sum(u.inv_deg) " +
+						"FROM coread_recent r JOIN coread_user_weight u ON u.user_id = r.user_id " +
+						"GROUP BY r.work_id",
+				)
+				statement.execute("ANALYZE coread_user_weight")
+				statement.execute("ANALYZE coread_work_weight")
+				// A work with fewer than minReaders total readers can mathematically never reach minReaders
+				// shared readers in any pair. Pruning them before the self-join eliminates ~90%+ of noise
+				// rows without changing any surviving pair or weight.
+				statement.execute(
+					"CREATE TEMP TABLE coread_eligible (" +
+						"user_id TEXT NOT NULL, work_id BIGINT NOT NULL, " +
+						"last_seen TIMESTAMPTZ NOT NULL, liked BOOLEAN NOT NULL, " +
+						"inv_deg DOUBLE PRECISION NOT NULL" +
+						") ON COMMIT DROP",
+				)
 			}
-			val (minWork, maxWork, accountWorks) = connection.createStatement().use { statement ->
-				statement.executeQuery("SELECT min(work_id), max(work_id), count(*) FROM coread_recent").use { rows ->
+			connection.prepareStatement(
+				"""
+				INSERT INTO coread_eligible (user_id, work_id, last_seen, liked, inv_deg)
+				SELECT r.user_id, r.work_id, r.last_seen, r.liked, u.inv_deg
+				FROM coread_recent r
+				JOIN coread_work_weight w ON w.work_id = r.work_id AND w.readers >= ?
+				JOIN coread_user_weight u ON u.user_id = r.user_id
+				""".trimIndent(),
+			).use { statement ->
+				statement.setInt(1, minReaders)
+				statement.executeUpdate()
+			}
+			connection.createStatement().use { statement ->
+				statement.execute("CREATE INDEX ON coread_eligible (user_id, work_id)")
+				statement.execute("ANALYZE coread_eligible")
+				statement.execute(
+					"CREATE TEMP TABLE coread_pairs (" +
+						"work_a BIGINT NOT NULL, work_b BIGINT NOT NULL, " +
+						"readers INTEGER NOT NULL, weighted DOUBLE PRECISION NOT NULL" +
+						") ON COMMIT DROP",
+				)
+			}
+			val accountWorks = connection.createStatement().use { statement ->
+				statement.executeQuery("SELECT count(*) FROM coread_recent").use { rows ->
 					rows.next()
-					Triple(rows.getLong(1), rows.getLong(2), rows.getLong(3))
+					rows.getLong(1)
+				}
+			}
+			val eligibleRows = connection.createStatement().use { statement ->
+				statement.executeQuery("SELECT count(*) FROM coread_eligible").use { rows ->
+					rows.next()
+					rows.getLong(1)
 				}
 			}
 			var batches = 0
-			if (accountWorks > 0) {
-				batches = (accountWorks / CO_READ_ROWS_PER_BATCH + 1).toInt().coerceAtMost(CO_READ_MAX_BATCHES)
-				val width = (maxWork - minWork) / batches + 1
+			if (eligibleRows > 0) {
+				// Modulo bucketing spreads dense low work IDs uniformly across every batch instead of
+				// piling 90% of popular works into batch 0 of a min..max range.
+				batches = (eligibleRows / CO_READ_ROWS_PER_BATCH + 1).toInt().coerceIn(1, CO_READ_MAX_BATCHES)
 				connection.prepareStatement(
 					"""
-					INSERT INTO coread_pairs (work_a, work_b, readers)
-					SELECT x.work_id, y.work_id, count(*)::int
-					FROM coread_recent x
-					JOIN coread_recent y ON y.user_id = x.user_id AND y.work_id > x.work_id
-					WHERE x.work_id >= ? AND x.work_id < ?
+					INSERT INTO coread_pairs (work_a, work_b, readers, weighted)
+					SELECT x.work_id,
+					       y.work_id,
+					       count(*)::int,
+					       sum(
+					         x.inv_deg
+					         * ($CO_READ_TIME_FLOOR + (1.0 - $CO_READ_TIME_FLOOR) *
+					             exp(-abs(extract(epoch FROM (x.last_seen - y.last_seen))) / $CO_READ_TIME_SCALE_SECONDS))
+					         * CASE WHEN x.liked AND y.liked THEN $CO_READ_COLIKE_BOOST ELSE 1.0 END
+					       )
+					FROM coread_eligible x
+					JOIN coread_eligible y ON y.user_id = x.user_id AND y.work_id > x.work_id
+					WHERE (x.work_id % ?) = ?
 					GROUP BY x.work_id, y.work_id
 					HAVING count(*) >= ?
 					""".trimIndent(),
 				).use { statement ->
 					for (batch in 0 until batches) {
-						statement.setLong(1, minWork + batch * width)
-						statement.setLong(2, minWork + (batch + 1) * width)
+						statement.setLong(1, batches.toLong())
+						statement.setLong(2, batch.toLong())
 						statement.setInt(3, minReaders)
 						statement.executeUpdate()
 					}
@@ -1811,18 +2274,76 @@ class WorkRepository(internal val dataSource: DataSource) : DedupeRunGuard {
 			}
 			val pairs = connection.createStatement().use { statement ->
 				statement.executeUpdate("DELETE FROM work_coread")
-				statement.executeUpdate(
+				val inserted = statement.executeUpdate(
 					"INSERT INTO work_coread (work_a, work_b, readers, refreshed_at) " +
 						"SELECT work_a, work_b, readers, now() FROM coread_pairs",
 				).toLong()
+				statement.executeUpdate("DELETE FROM work_coread_neighbor")
+				inserted
 			}
-			connection.commit()
+			if (pairs > 0) {
+				connection.createStatement().use { statement ->
+					statement.execute("CREATE INDEX ON coread_pairs (work_a)")
+					statement.execute("CREATE INDEX ON coread_pairs (work_b)")
+					statement.execute("ANALYZE coread_pairs")
+				}
+				val neighborBatches = (pairs / CO_READ_ROWS_PER_BATCH + 1).toInt().coerceIn(1, CO_READ_MAX_BATCHES)
+				// Shrunk IUF-weighted asymmetric similarity (RP3beta / Aiolli popularity debiasing):
+				//   shrink = n / (n + lambda)
+				//   score(i -> j) = shrink * min(1.0, weighted_ij / (W_i^(1 - beta) * W_j^beta))
+				// Beta > 0.5 penalizes blockbuster target hubs so niche/mid-tail neighbours surface.
+				connection.prepareStatement(
+					"""
+					INSERT INTO work_coread_neighbor (work_id, other_work_id, readers, score, refreshed_at)
+					SELECT work_id, other_work_id, readers, score::real, now() FROM (
+						SELECT directed.work_id,
+						       directed.other_work_id,
+						       directed.readers,
+						       (directed.readers::float8 / (directed.readers::float8 + $CO_READ_SHRINKAGE)) *
+						         least(
+						           1.0,
+						           directed.weighted / NULLIF(
+						             power(own_w.total_weight, 1.0 - $CO_READ_POPULARITY_BETA) *
+						               power(other_w.total_weight, $CO_READ_POPULARITY_BETA),
+						             0.0
+						           )
+						         ) AS score,
+						       row_number() OVER (
+						         PARTITION BY directed.work_id
+						         ORDER BY (directed.readers::float8 / (directed.readers::float8 + $CO_READ_SHRINKAGE)) *
+						           least(
+						             1.0,
+						             directed.weighted / NULLIF(
+						               power(own_w.total_weight, 1.0 - $CO_READ_POPULARITY_BETA) *
+						                 power(other_w.total_weight, $CO_READ_POPULARITY_BETA),
+						               0.0
+						             )
+						           ) DESC,
+						           directed.other_work_id
+						       ) AS rank
+						FROM (
+							SELECT work_a AS work_id, work_b AS other_work_id, readers, weighted
+							FROM coread_pairs WHERE (work_a % ?) = ?
+							UNION ALL
+							SELECT work_b AS work_id, work_a AS other_work_id, readers, weighted
+							FROM coread_pairs WHERE (work_b % ?) = ?
+						) directed
+						JOIN coread_work_weight own_w ON own_w.work_id = directed.work_id
+						JOIN coread_work_weight other_w ON other_w.work_id = directed.other_work_id
+					) ranked
+					WHERE rank <= $CO_READ_STORED_NEIGHBOURS AND score > 0
+					""".trimIndent(),
+				).use { statement ->
+					for (batch in 0 until neighborBatches) {
+						statement.setLong(1, neighborBatches.toLong())
+						statement.setLong(2, batch.toLong())
+						statement.setLong(3, neighborBatches.toLong())
+						statement.setLong(4, batch.toLong())
+						statement.executeUpdate()
+					}
+				}
+			}
 			CoReadRefresh(accountWorks = accountWorks, pairs = pairs, accountBuckets = buckets, pairBatches = batches)
-		} catch (error: Exception) {
-			connection.rollback()
-			throw error
-		} finally {
-			connection.autoCommit = true
 		}
 	}
 
@@ -2348,11 +2869,19 @@ class WorkRepository(internal val dataSource: DataSource) : DedupeRunGuard {
 		ownYear: Int?,
 		passers: Int = 0,
 		catalogueRec: Double = 0.0,
+		tagScore: Double = 0.0,
+		sameCreator: Boolean = false,
+		samePublication: Boolean = false,
+		crossFormat: Boolean = false,
 	): Double = computeSimilarityScore(
 		genre = genre,
 		bestGenre = bestGenre,
 		coReadCosine = coReadCosine,
 		catalogueRec = catalogueRec,
+		tagScore = tagScore,
+		sameCreator = sameCreator,
+		samePublication = samePublication,
+		crossFormat = crossFormat,
 		bayesian = bayesian,
 		globalMean = globalMean,
 		readers = readers,
@@ -2481,6 +3010,91 @@ class WorkRepository(internal val dataSource: DataSource) : DedupeRunGuard {
 				"UPDATE work_enrichment SET recs_rechecked_at = now() WHERE work_id = ? AND recs_rechecked_at IS NULL",
 			).use { statement ->
 				statement.setLong(1, workId)
+				statement.executeUpdate()
+			}
+		}
+	}
+
+	/**
+	 * Reopens works described before granular tags, creators, publications, and relations were stored,
+	 * most-read first, so existing works gradually collect those signals without bursting upstream APIs.
+	 */
+	fun reopenForSignals(limit: Int): Int = dataSource.connection.use { connection ->
+		connection.prepareStatement(
+			"""
+			UPDATE work_enrichment SET done_at = NULL, attempts = 0, next_attempt_at = now(),
+				signals_rechecked_at = now()
+			WHERE work_id IN (
+				SELECT e.work_id
+				FROM work_enrichment e
+				JOIN work w ON w.id = e.work_id AND w.merged_into IS NULL
+				WHERE e.done_at IS NOT NULL AND e.signals_rechecked_at IS NULL
+				  AND lower(coalesce(w.content_type, '')) <> '${CatalogueCoverage.UNCATALOGUED_TYPE}'
+				  AND EXISTS (SELECT 1 FROM work_external_id x WHERE x.work_id = w.id)
+				  AND NOT EXISTS (SELECT 1 FROM work_tag t WHERE t.work_id = w.id)
+				ORDER BY (SELECT count(*) FROM work_alias_observation o WHERE o.work_id = w.id) DESC, e.work_id
+				LIMIT ?
+			)
+			""".trimIndent(),
+		).use { statement ->
+			statement.setInt(1, limit)
+			statement.executeUpdate()
+		}
+	}
+
+	/** Records that this work's catalogue answer was read with tags, creators, publications and relations kept. */
+	fun markSignalsChecked(workId: Long) {
+		dataSource.connection.use { connection ->
+			connection.prepareStatement(
+				"UPDATE work_enrichment SET signals_rechecked_at = now() WHERE work_id = ? AND signals_rechecked_at IS NULL",
+			).use { statement ->
+				statement.setLong(1, workId)
+				statement.executeUpdate()
+			}
+		}
+	}
+
+	/**
+	 * Active works carrying an AniList id that have not yet been queried for AniList recommendations
+	 * and ranked tags, most-read first. Returned as `(workId, anilistId)`.
+	 */
+	fun pendingAniListEnrichments(limit: Int): List<Pair<Long, Int>> = dataSource.connection.use { connection ->
+		connection.prepareStatement(
+			"""
+			SELECT w.id, x.external_id::int
+			FROM work_external_id x
+			JOIN work w ON w.id = x.work_id AND w.merged_into IS NULL
+			LEFT JOIN work_enrichment e ON e.work_id = w.id
+			WHERE x.provider = 'anilist'
+			  AND x.external_id ~ '^[0-9]+$'
+			  AND length(x.external_id) <= 9
+			  AND lower(coalesce(w.content_type, '')) <> '${CatalogueCoverage.UNCATALOGUED_TYPE}'
+			  AND (e.work_id IS NULL OR e.anilist_checked_at IS NULL)
+			ORDER BY (SELECT count(*) FROM work_alias_observation o WHERE o.work_id = w.id) DESC, w.id
+			LIMIT ?
+			""".trimIndent(),
+		).use { statement ->
+			statement.setInt(1, limit)
+			statement.executeQuery().use { rows ->
+				buildList { while (rows.next()) add(rows.getLong(1) to rows.getInt(2)) }
+			}
+		}
+	}
+
+	/** Marks [workIds] as checked against AniList so they are not re-fetched on every sweep. */
+	fun markAniListChecked(workIds: Collection<Long>) {
+		if (workIds.isEmpty()) return
+		dataSource.connection.use { connection ->
+			connection.prepareStatement(
+				"""
+				INSERT INTO work_enrichment (work_id, title, year, content_type, done_at, anilist_checked_at)
+				SELECT w.id, w.canonical_title, w.year, w.content_type, now(), now()
+				FROM work w
+				WHERE w.id = ANY(?)
+				ON CONFLICT (work_id) DO UPDATE SET anilist_checked_at = now()
+				""".trimIndent(),
+			).use { statement ->
+				statement.setArray(1, connection.createArrayOf("bigint", workIds.toTypedArray()))
 				statement.executeUpdate()
 			}
 		}
@@ -3178,6 +3792,16 @@ class WorkRepository(internal val dataSource: DataSource) : DedupeRunGuard {
 						"SELECT ?, target_provider, target_external_id, kind, weight FROM work_catalogue_recommendation WHERE work_id = ? " +
 						"ON CONFLICT (work_id, target_provider, target_external_id, kind) DO UPDATE " +
 						"SET weight = GREATEST(work_catalogue_recommendation.weight, EXCLUDED.weight)",
+					"INSERT INTO work_tag (work_id, tag, weight, origin) " +
+						"SELECT ?, tag, weight, origin FROM work_tag WHERE work_id = ? " +
+						"ON CONFLICT (work_id, tag) DO UPDATE " +
+						"SET weight = GREATEST(work_tag.weight, EXCLUDED.weight)",
+					"INSERT INTO work_creator (work_id, creator_key, role) " +
+						"SELECT ?, creator_key, role FROM work_creator WHERE work_id = ? " +
+						"ON CONFLICT DO NOTHING",
+					"INSERT INTO work_publication (work_id, publication_key) " +
+						"SELECT ?, publication_key FROM work_publication WHERE work_id = ? " +
+						"ON CONFLICT DO NOTHING",
 					"UPDATE work_external_id SET work_id = ? WHERE work_id = ?",
 					"UPDATE comment SET work_id = ? WHERE work_id = ?",
 				).forEach { sql ->
@@ -3192,6 +3816,12 @@ class WorkRepository(internal val dataSource: DataSource) : DedupeRunGuard {
 				// a hash from a source the target already has, or a rating by someone who rated both,
 				// would collide. Those rows stay behind rather than being dropped.
 				listOf(
+					"INSERT INTO work_relation (from_work, to_work, type, chapter_offset) " +
+						"SELECT ?, to_work, type, chapter_offset FROM work_relation WHERE from_work = ? AND to_work <> ? " +
+						"ON CONFLICT DO NOTHING",
+					"INSERT INTO work_relation (from_work, to_work, type, chapter_offset) " +
+						"SELECT from_work, ?, type, chapter_offset FROM work_relation WHERE to_work = ? AND from_work <> ? " +
+						"ON CONFLICT DO NOTHING",
 					"UPDATE work_cover_hash SET work_id = ? WHERE work_id = ? " +
 						"AND source NOT IN (SELECT source FROM work_cover_hash WHERE work_id = ?)",
 					"UPDATE rating SET work_id = ? WHERE work_id = ? " +
@@ -3513,15 +4143,22 @@ class WorkRepository(internal val dataSource: DataSource) : DedupeRunGuard {
 		private val log = org.slf4j.LoggerFactory.getLogger(WorkRepository::class.java)
 
 		/**
-		 * Maps a raw catalogue recommendation `(kind, weight, direction)` onto `(0.0, 1.0]`.
+		 * Maps a raw catalogue recommendation `(kind, weight, direction, provider)` onto `(0.0, 1.0]`.
 		 * Human-curated recommendations (`user`) outrank automated tag overlap (`category`), and direct
 		 * outgoing recommendations outrank reverse incoming ones.
 		 */
-		internal fun catalogueRecommendationStrength(kind: String, weight: Int, outgoing: Boolean = true): Double {
+		internal fun catalogueRecommendationStrength(
+			kind: String,
+			weight: Int,
+			outgoing: Boolean = true,
+			provider: String = "mangaupdates",
+		): Double {
 			if (weight <= 0) return 0.0
 			val base = when (kind) {
-				CatalogueRecommendation.KIND_USER ->
-					(ln(1.0 + weight) / ln(1.0 + MU_USER_REC_SATURATION)).coerceIn(MU_USER_REC_FLOOR, 1.0)
+				CatalogueRecommendation.KIND_USER -> {
+					val sat = if (provider == "anilist") AL_USER_REC_SATURATION else MU_USER_REC_SATURATION
+					(ln(1.0 + weight) / ln(1.0 + sat)).coerceIn(MU_USER_REC_FLOOR, 1.0)
+				}
 				CatalogueRecommendation.KIND_CATEGORY ->
 					CATALOGUE_CATEGORY_REC_SCALE *
 						(ln(1.0 + weight) / ln(1.0 + MU_CATEGORY_REC_SATURATION)).coerceIn(0.0, 1.0)
@@ -3530,11 +4167,67 @@ class WorkRepository(internal val dataSource: DataSource) : DedupeRunGuard {
 			return if (outgoing) base else base * CATALOGUE_REVERSE_REC_SCALE
 		}
 
+		internal fun isCrossFormat(ownType: String?, candidateType: String?): Boolean {
+			val a = ownType?.lowercase() ?: return false
+			val b = candidateType?.lowercase() ?: return false
+			return a in COMIC_TYPES && b in COMIC_TYPES && a != b
+		}
+
+		/**
+		 * Prevents a single prolific author or directly-related sequel chain from crowding out
+		 * discovery in the top [DIVERSITY_TOP_WINDOW] slots, without mutating scores or dropping items.
+		 */
+		internal fun diversifySimilar(
+			ranked: List<SimilarWork>,
+			creatorsByWork: Map<Long, Set<String>>,
+			relatedIds: Set<Long>,
+			limit: Int,
+		): List<SimilarWork> {
+			if (ranked.size <= 1 || (creatorsByWork.isEmpty() && relatedIds.isEmpty())) {
+				return ranked.take(limit)
+			}
+			val topWindow = minOf(limit, DIVERSITY_TOP_WINDOW)
+			val selected = ArrayList<SimilarWork>(minOf(limit, ranked.size))
+			val deferred = ArrayList<SimilarWork>()
+			val creatorCounts = HashMap<String, Int>()
+			var relatedCount = 0
+
+			for (candidate in ranked) {
+				if (selected.size < topWindow) {
+					val isRelated = candidate.workId in relatedIds
+					val creators = creatorsByWork[candidate.workId].orEmpty()
+					val relatedFull = isRelated && relatedCount >= MAX_RELATED_TOP
+					val creatorFull = creators.any { (creatorCounts[it] ?: 0) >= MAX_PER_CREATOR_TOP }
+					if (relatedFull || creatorFull) {
+						deferred += candidate
+					} else {
+						selected += candidate
+						if (isRelated) relatedCount++
+						creators.forEach { key -> creatorCounts[key] = (creatorCounts[key] ?: 0) + 1 }
+					}
+				} else {
+					deferred += candidate
+				}
+			}
+
+			if (selected.size < limit && deferred.isNotEmpty()) {
+				for (item in deferred) {
+					if (selected.size >= limit) break
+					selected += item
+				}
+			}
+			return selected
+		}
+
 		internal fun computeSimilarityScore(
 			genre: Double,
 			bestGenre: Double,
 			coReadCosine: Double,
 			catalogueRec: Double = 0.0,
+			tagScore: Double = 0.0,
+			sameCreator: Boolean = false,
+			samePublication: Boolean = false,
+			crossFormat: Boolean = false,
 			bayesian: Double? = null,
 			globalMean: Double? = null,
 			readers: Int = 0,
@@ -3542,9 +4235,16 @@ class WorkRepository(internal val dataSource: DataSource) : DedupeRunGuard {
 			ownYear: Int? = null,
 			passers: Int = 0,
 		): Double {
-			val base = genre +
-				CO_READ_WEIGHT * bestGenre * coReadCosine +
-				CATALOGUE_REC_WEIGHT * bestGenre * catalogueRec.coerceIn(0.0, 1.0)
+			// Normalize genre against bestGenre (which is 1.0 in production when genre is Global-IDF
+			// Weighted Cosine in [0, 1]) so all channels combine on a globally calibrated scale.
+			val normGenre = if (genre > 0.0 && bestGenre > 0.0) (genre / bestGenre).coerceAtMost(1.0) else 0.0
+			val base = normGenre +
+				TAG_WEIGHT * tagScore.coerceIn(0.0, 1.0) +
+				CO_READ_WEIGHT * coReadCosine.coerceIn(0.0, 1.0) +
+				CATALOGUE_REC_WEIGHT * catalogueRec.coerceIn(0.0, 1.0) +
+				(if (sameCreator) SAME_CREATOR_WEIGHT else 0.0) +
+				(if (samePublication) SAME_PUBLICATION_WEIGHT else 0.0)
+			val format = if (crossFormat) CROSS_FORMAT_FACTOR else 1.0
 			val quality = if (bayesian != null && globalMean != null) {
 				1.0 + QUALITY_WEIGHT * ((bayesian - globalMean) / RATING_HALF_SPAN).coerceIn(-1.0, 1.0)
 			} else {
@@ -3562,7 +4262,7 @@ class WorkRepository(internal val dataSource: DataSource) : DedupeRunGuard {
 			} else {
 				1.0
 			}
-			return base * quality * readership * era * passed
+			return base * format * quality * readership * era * passed
 		}
 
 		const val ALIAS_AGREEMENT_REQUIRED = 5
@@ -3604,7 +4304,7 @@ class WorkRepository(internal val dataSource: DataSource) : DedupeRunGuard {
 		const val MAX_SIMILAR = 40
 
 		/** Genres that seed the candidate set, rarest first - see [similarTo]. */
-		const val SIMILAR_SEED_GENRES = 3
+		const val SIMILAR_SEED_GENRES = 5
 
 		/** Ceiling on works scored for one request, so a common genre cannot make it unbounded. */
 		const val SIMILAR_CANDIDATES = 4_000
@@ -3615,31 +4315,82 @@ class WorkRepository(internal val dataSource: DataSource) : DedupeRunGuard {
 		/** Genre candidates re-scored per answer slot, so the adjustments have something to reorder. */
 		const val SIMILAR_RESCORE_POOL = 5
 
+		/** Granular tag retrieval bounds (`work_tag`). */
+		const val TAG_SEED_LIMIT = 15
+		const val TAG_RETRIEVAL_SEEDS = 8
+		const val TAG_SHARED_REQUIRED = 2
+		const val TAG_CANDIDATES = 3_000
+		const val TAG_RESCORE_POOL = 3
+
+		/** Same-creator candidates pulled directly so an author's other works always surface. */
+		const val SAME_CREATOR_NEIGHBOURS = 20
+
+		/** Franchise & creator de-crowding limits for the top slots. */
+		const val DIVERSITY_TOP_WINDOW = 12
+		const val MAX_PER_CREATOR_TOP = 2
+		const val MAX_RELATED_TOP = 2
+
+		private val COMIC_TYPES = setOf("manga", "manhwa", "manhua")
+
 		/**
 		 * A candidate of the same kind as the work asked about, or one whose kind nobody stated. Takes
 		 * the asked-about work's id twice; `w` is the candidate.
 		 */
 		const val SAME_CONTENT_TYPE = "w.content_type IS NULL" +
-			" OR w.content_type = (SELECT content_type FROM work WHERE id = ?)" +
+			" OR lower(w.content_type) = (SELECT lower(content_type) FROM work WHERE id = ?)" +
 			" OR (SELECT content_type FROM work WHERE id = ?) IS NULL"
+
+		/**
+		 * Allows comic formats (`manga`, `manhwa`, `manhua`) to cross-suggest on strong behavioral or
+		 * curated signals while keeping `novel` / `hentai` boundaries strict. Takes `workId` 3 times.
+		 */
+		const val COMPATIBLE_COMIC_TYPE = "w.content_type IS NULL" +
+			" OR lower(w.content_type) = (SELECT lower(content_type) FROM work WHERE id = ?)" +
+			" OR (SELECT content_type FROM work WHERE id = ?) IS NULL" +
+			" OR (lower(w.content_type) IN ('manga', 'manhwa', 'manhua')" +
+			" AND (SELECT lower(content_type) FROM work WHERE id = ?) IN ('manga', 'manhwa', 'manhua'))"
 
 		/** Co-read neighbours considered per answer, strongest first. */
 		const val CO_READ_NEIGHBOURS = 50
 
-		/** A perfectly co-read work (cosine 1) adds one and a half times the answer's best genre score. */
+		/** Top pre-ranked Shrunk IUF-RP3beta neighbours stored per work during the daily rebuild. */
+		const val CO_READ_STORED_NEIGHBOURS = 100
+
+		/** IUF user-degree damping exponent: heavy readers contribute less per pair than focused readers. */
+		const val CO_READ_USER_ALPHA = 0.5
+
+		/** Asymmetric popularity debiasing exponent (> 0.5 dampens blockbuster hubs, lifting mid-tail). */
+		const val CO_READ_POPULARITY_BETA = 0.6
+
+		/** Support shrinkage prior `n / (n + lambda)` suppressing noisy low-count pairs. */
+		const val CO_READ_SHRINKAGE = 20.0
+
+		/** Temporal proximity decay for co-reading pairs (90-day scale, 0.35 floor for older pairs). */
+		const val CO_READ_TIME_FLOOR = 0.35
+		const val CO_READ_TIME_SCALE_SECONDS = 90.0 * 86_400.0
+
+		/** Rating thresholds inside co-reading: <= 2 stars excluded; both >= 4 stars boosted 1.5x. */
+		const val CO_READ_NEGATIVE_RATING_MAX = 4
+		const val CO_READ_POSITIVE_RATING = 8
+		const val CO_READ_COLIKE_BOOST = 1.5
+
+		/** Channel weights on the calibrated [0, 1] scale. */
 		const val CO_READ_WEIGHT = 1.5
+		const val CATALOGUE_REC_WEIGHT = 1.25
+		const val TAG_WEIGHT = 1.15
+		const val SAME_CREATOR_WEIGHT = 0.55
+		const val SAME_PUBLICATION_WEIGHT = 0.12
+		const val CROSS_FORMAT_FACTOR = 0.85
 
 		/** Catalogue recommendations considered per answer, strongest first. */
 		const val CATALOGUE_REC_NEIGHBOURS = 50
 
-		/** Strong human catalogue recommendation adds 1.25x best genre score (just under co-reading). */
-		const val CATALOGUE_REC_WEIGHT = 1.25
-
-		/** Minimum normalized strength for even a single human-curated MangaUpdates recommendation. */
+		/** Minimum normalized strength for even a single human-curated recommendation. */
 		const val MU_USER_REC_FLOOR = 0.25
 
 		/** Human recommendation weight at which strength saturates at 1.0. */
 		const val MU_USER_REC_SATURATION = 20.0
+		const val AL_USER_REC_SATURATION = 30.0
 
 		/** Automated MangaUpdates category_recommendations cap at half the strength of user recs. */
 		const val CATALOGUE_CATEGORY_REC_SCALE = 0.5

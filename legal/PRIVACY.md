@@ -107,9 +107,11 @@ They are, plainly, a record of which manga you opened while the community featur
 are in your export, and they are deleted with your account.
 
 From these notes the server also counts, for pairs of works, how many accounts opened both — that is
-what lets a suggestion say that people who read one manga often read another. A pair is kept only
-when at least ten accounts opened both, and the count is all that is kept: it records no account. It
-is rebuilt from scratch every day, so an account deleted today has left it by tomorrow.
+what lets a suggestion say that people who read one manga often read another. Works an account rated
+poorly (two stars or below) are left out of its contribution, and pairs it rated highly together
+(four stars or above) carry more weight. A pair is kept only when at least ten accounts opened both,
+and only the aggregate count and score are kept: it records no account. It is rebuilt from scratch
+every day, so an account deleted today has left it by tomorrow.
 
 ### The manga you pass on
 

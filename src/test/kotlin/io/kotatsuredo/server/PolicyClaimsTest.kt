@@ -97,6 +97,15 @@ class PolicyClaimsTest {
 		val coRead = columns().filter { it.first == "work_coread" }.map { it.second }.toSet()
 		assertTrue(coRead.isNotEmpty(), "work_coread is gone - check legal/PRIVACY.md")
 		assertEquals(setOf("work_a", "work_b", "readers", "refreshed_at"), coRead, "work_coread gained a column")
+
+		val neighbors = columns().filter { it.first == "work_coread_neighbor" }.map { it.second }.toSet()
+		assertTrue(neighbors.isNotEmpty(), "work_coread_neighbor is gone - check legal/PRIVACY.md")
+		assertEquals(
+			setOf("work_id", "other_work_id", "readers", "score", "refreshed_at"),
+			neighbors,
+			"work_coread_neighbor gained a column",
+		)
+		assertEquals(10, io.kotatsuredo.server.works.WorkRepository.CO_READ_MIN_READERS)
 	}
 
 	/**
