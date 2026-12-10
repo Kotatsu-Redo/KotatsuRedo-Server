@@ -180,12 +180,6 @@ class CatalogueLookup(
 				.groupBy { Triple(it.targetProvider, it.targetExternalId, it.kind) }
 				.values
 				.map { group -> group.maxBy { it.weight } },
-			tags = records.flatMap { it.tags }
-				.groupBy { it.tag }
-				.values
-				.map { group -> group.maxBy { it.weight } },
-			creators = records.flatMap { it.creators }.distinct(),
-			publications = records.flatMap { it.publications }.distinct(),
 		)
 	}
 

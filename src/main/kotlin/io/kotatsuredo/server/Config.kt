@@ -39,8 +39,6 @@ data class Config(
 	val dedupeSweepEnabled: Boolean = true,
 	/** Maximum merges applied per duplicate sweep; caps blast radius and drains backlogs gradually. */
 	val dedupeMaxMergesPerRun: Int = WorkDeduplicator.MAX_MERGES_PER_RUN,
-	/** Whether the optional batched AniList GraphQL enricher runs for works carrying an AniList id. */
-	val anilistEnrichmentEnabled: Boolean = true,
 ) {
 
 	val isProduction: Boolean get() = environment == "production"
@@ -114,7 +112,6 @@ data class Config(
 				dedupeSweepEnabled = env.optionalBoolean("DEDUPE_SWEEP_ENABLED") ?: true,
 				dedupeMaxMergesPerRun = env.optionalInt("DEDUPE_MAX_MERGES_PER_RUN")
 					?: WorkDeduplicator.MAX_MERGES_PER_RUN,
-				anilistEnrichmentEnabled = env.optionalBoolean("ANILIST_ENRICHMENT_ENABLED") ?: true,
 				bootstrapModerator = bootstrapUsername?.let { it to requireNotNull(bootstrapPassword) },
 				database = database,
 			).also { it.validate() }

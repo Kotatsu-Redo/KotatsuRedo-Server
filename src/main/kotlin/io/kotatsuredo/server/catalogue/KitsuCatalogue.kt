@@ -1,6 +1,5 @@
 package io.kotatsuredo.server.catalogue
 
-import io.kotatsuredo.server.works.CatalogueTags
 import io.kotatsuredo.server.works.TitleNormalizer
 import io.kotatsuredo.server.works.WorkCompatibility
 import kotlinx.serialization.json.Json
@@ -112,7 +111,6 @@ class KitsuCatalogue(
 			year = attributes.str("startDate")?.take(4)?.toIntOrNull(),
 			contentType = attributes.str("subtype"),
 			nsfw = attributes["nsfw"]?.jsonPrimitive?.contentOrNull == "true",
-			publications = listOfNotNull(attributes.str("serialization")?.let(CatalogueTags::publicationKey)),
 			externalIds = buildMap {
 				val mappingIds = this@toRecord["relationships"]?.jsonObject
 					?.get("mappings")?.jsonObject

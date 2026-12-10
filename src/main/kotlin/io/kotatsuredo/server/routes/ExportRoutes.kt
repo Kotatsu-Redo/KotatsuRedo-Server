@@ -75,13 +75,6 @@ data class ExportedGenreDto(
 )
 
 @Serializable
-data class ExportedAuthorDto(
-	@SerialName("work_id") val workId: String,
-	val author: String,
-	@SerialName("reported_at") val reportedAt: String,
-)
-
-@Serializable
 data class ExportedCoverDto(
 	val source: String,
 	val key: String,
@@ -110,8 +103,6 @@ data class ExportDto(
 	val opened: List<ExportedOpenedDto> = emptyList(),
 	/** Genres the sources of those manga listed, as reported from this account. */
 	val genres: List<ExportedGenreDto> = emptyList(),
-	/** Normalized authors those sources listed, as reported from this account. */
-	val authors: List<ExportedAuthorDto> = emptyList(),
 	/** Cover addresses those sources showed, as reported from this account. */
 	val covers: List<ExportedCoverDto> = emptyList(),
 	/** Manga this account said it was not interested in. */
@@ -236,23 +227,6 @@ fun Route.exportRoutes(
 					)
 				}
 				genreCursor = page.lastOrNull()?.let { it.workId to it.genre } ?: genreCursor
-			} while (page.size == EXPORT_PAGE_SIZE)
-
-			write("],\"authors\":[")
-			first = true
-			var authorCursor: Pair<Long, String>? = null
-			do {
-				val page = works.creatorObservationsByPage(identity.id, authorCursor, EXPORT_PAGE_SIZE)
-				page.forEach { observation ->
-					if (!first) write(",")
-					first = false
-					write(
-						exportJson.encodeToString(
-							ExportedAuthorDto(observation.workId.toString(), observation.creatorKey, observation.createdAt.iso()),
-						),
-					)
-				}
-				authorCursor = page.lastOrNull()?.let { it.workId to it.creatorKey } ?: authorCursor
 			} while (page.size == EXPORT_PAGE_SIZE)
 
 			write("],\"covers\":[")

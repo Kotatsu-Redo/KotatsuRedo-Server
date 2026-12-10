@@ -1,6 +1,5 @@
 package io.kotatsuredo.server.catalogue
 
-import io.kotatsuredo.server.works.CatalogueTags
 import io.kotatsuredo.server.works.TitleNormalizer
 import io.kotatsuredo.server.works.WorkCompatibility
 import kotlinx.coroutines.delay
@@ -126,45 +125,12 @@ class MangaDexCatalogue(
 		}.distinct()
 		val canonical = titles.firstOrNull() ?: return null
 
-		// Tags ride along in the search response we already make, so genres and granular theme tags
-		// cost no extra request.
-		val rawTags = (attributes["tags"] as? JsonArray).orEmpty().mapNotNull { tag ->
-			val attrs = (tag as? JsonObject)?.get("attributes") as? JsonObject ?: return@mapNotNull null
-			val name = (attrs["name"] as? JsonObject)?.let { (it["en"] as? JsonPrimitive)?.contentOrNull }
-				?: return@mapNotNull null
-			val group = attrs.str("group")
-			name to group
+		// Tags ride along in the search response we already make, so genres cost no extra request.
+		val genres = (attributes["tags"] as? JsonArray).orEmpty().mapNotNull { tag ->
+			((tag as? JsonObject)?.get("attributes") as? JsonObject)
+				?.let { it["name"] as? JsonObject }
+				?.let { (it["en"] as? JsonPrimitive)?.contentOrNull }
 		}
-		val genres = rawTags.map { it.first }
-		val tags = buildList {
-			rawTags.forEach { (name, group) ->
-				val parsed = CatalogueTags.parseTag(name) ?: return@forEach
-				// Themes and content descriptors are more specific than broad genres.
-				val weight = when (group) {
-					"theme", "content" -> 1.0
-					"genre" -> 0.7
-					else -> 0.5
-				}
-				add(CatalogueTag(tag = parsed, weight = weight, origin = PROVIDER))
-			}
-			attributes.str("publicationDemographic")?.let(CatalogueTags::parseTag)?.let { demo ->
-				add(CatalogueTag(tag = demo, weight = 0.7, origin = PROVIDER))
-			}
-		}.groupBy { it.tag }.values.map { group -> group.maxBy { it.weight } }
-
-		val relationships = (this["relationships"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
-		val creators = relationships.mapNotNull { rel ->
-			val type = rel.str("type")
-			if (type != "author" && type != "artist") return@mapNotNull null
-			val relId = rel.str("id")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-			CatalogueCreator(key = "md:$relId", role = type)
-		}.distinct()
-		val relations = relationships.mapNotNull { rel ->
-			if (rel.str("type") != "manga") return@mapNotNull null
-			val relId = rel.str("id")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-			val mapped = rel.str("related")?.let(::mapRelation) ?: return@mapNotNull null
-			CatalogueRelation(type = mapped, targetTitle = null, targetId = relId, targetProvider = PROVIDER)
-		}.distinct()
 
 		val links = attributes["links"] as? JsonObject
 		return CatalogueRecord(
@@ -176,9 +142,6 @@ class MangaDexCatalogue(
 			contentType = attributes.str("originalLanguage")?.let(::contentTypeOf),
 			nsfw = attributes.str("contentRating") in ADULT_RATINGS,
 			genres = genres,
-			tags = tags,
-			creators = creators,
-			relations = relations,
 			externalIds = buildMap {
 				put(PROVIDER, id)
 				links?.str("mal")?.let { put("mal", it) }
@@ -187,14 +150,6 @@ class MangaDexCatalogue(
 				links?.str("mu")?.let { put("mangaupdates", canonicalMangaUpdatesId(it)) }
 			},
 		)
-	}
-
-	private fun mapRelation(related: String): String? = when (related.lowercase()) {
-		"sequel" -> "sequel"
-		"prequel" -> "prequel"
-		"side_story", "spin_off" -> "side_story"
-		"alternate_story", "alternate_version", "adapted_from" -> "alternative_version"
-		else -> null
 	}
 
 	/**

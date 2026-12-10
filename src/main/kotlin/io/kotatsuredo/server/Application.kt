@@ -47,7 +47,6 @@ import io.kotatsuredo.server.routes.rulesRoute
 import io.ktor.server.http.content.staticResources
 import io.kotatsuredo.server.comments.CommentService
 import io.kotatsuredo.server.routes.commentRoutes
-import io.kotatsuredo.server.catalogue.AniListBatchEnricher
 import io.kotatsuredo.server.catalogue.CatalogueLookup
 import io.kotatsuredo.server.catalogue.JdkHttpFetcher
 import io.kotatsuredo.server.catalogue.KitsuCatalogue
@@ -171,10 +170,6 @@ fun main(args: Array<String>) {
 	}
 	// Describes newly seen works after the fact, so no reader waits on Kitsu or MangaUpdates.
 	WorkEnricher(workRepository, catalogue, ratings).schedule(jobs)
-	// Optional batched AniList GraphQL enrichment for works that already carry an AniList id.
-	if (config.anilistEnrichmentEnabled) {
-		AniListBatchEnricher(workRepository, fetcher).schedule(jobs)
-	}
 	// Counts which works the same accounts open, for suggestions; aggregate, rebuilt daily.
 	CoReading(workRepository).schedule(jobs)
 	jobs.launch(Dispatchers.IO) {

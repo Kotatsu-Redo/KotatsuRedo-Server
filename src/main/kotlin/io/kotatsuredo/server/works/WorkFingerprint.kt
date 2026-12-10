@@ -24,8 +24,6 @@ data class WorkFingerprint(
 	val genres: List<String> = emptyList(),
 	/** Where the source keeps this work's cover, if it is an address other readers could safely be sent to. */
 	val coverUrl: String? = null,
-	/** Authors listed by the source; normalized and promoted to `work_creator` only after quorum. */
-	val authors: List<String> = emptyList(),
 ) {
 	val allTitles: List<String> get() = (listOf(title) + altTitles).filter { it.isNotBlank() }
 }

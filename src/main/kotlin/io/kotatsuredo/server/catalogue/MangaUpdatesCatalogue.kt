@@ -1,9 +1,7 @@
 package io.kotatsuredo.server.catalogue
 
-import io.kotatsuredo.server.works.CatalogueTags
 import io.kotatsuredo.server.works.TitleNormalizer
 import io.kotatsuredo.server.works.WorkCompatibility
-import kotlin.math.ln
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -88,12 +86,10 @@ class MangaUpdatesCatalogue(
 		val relations = record["related_series"]?.jsonArray.orEmpty().mapNotNull { entry ->
 			val obj = entry.jsonObject
 			val type = obj.str("relation_type")?.let(::mapRelation) ?: return@mapNotNull null
-			val targetId = obj["related_series_id"]?.jsonPrimitive?.contentOrNull?.let(::canonicalMangaUpdatesId)
 			CatalogueRelation(
 				type = type,
 				targetTitle = obj.str("related_series_name"),
-				targetId = targetId,
-				targetProvider = PROVIDER,
+				targetId = obj["related_series_id"]?.jsonPrimitive?.contentOrNull,
 			)
 		}
 
@@ -104,12 +100,6 @@ class MangaUpdatesCatalogue(
 			.groupBy { Triple(it.targetProvider, it.targetExternalId, it.kind) }
 			.values
 			.map { group -> group.maxBy { it.weight } }
-
-		val tags = parseCategories(record["categories"]?.jsonArray)
-		val creators = parseCreators(record["authors"]?.jsonArray)
-		val publications = record["publications"]?.jsonArray.orEmpty()
-			.mapNotNull { it.jsonObject.str("publication_name")?.let(CatalogueTags::publicationKey) }
-			.distinct()
 
 		return CatalogueRecord(
 			provider = PROVIDER,
@@ -132,46 +122,8 @@ class MangaUpdatesCatalogue(
 				.mapNotNull { it.jsonObject.str("genre") }
 				.filterNot { it.equals(NON_ADULT_MATURE, ignoreCase = true) },
 			recommendations = recommendations,
-			tags = tags,
-			creators = creators,
-			publications = publications,
 		)
 	}
-
-	private fun parseCategories(entries: kotlinx.serialization.json.JsonArray?): List<CatalogueTag> =
-		entries.orEmpty().mapNotNull { element ->
-			val obj = element.jsonObject
-			val raw = obj.str("category") ?: return@mapNotNull null
-			val tag = CatalogueTags.parseTag(raw) ?: return@mapNotNull null
-			val plus = obj["votes_plus"]?.jsonPrimitive?.intOrNull ?: 0
-			val minus = obj["votes_minus"]?.jsonPrimitive?.intOrNull ?: 0
-			val votes = obj["votes"]?.jsonPrimitive?.intOrNull ?: (plus - minus)
-			val net = if (plus > 0 || minus > 0) plus - minus else votes
-			if (net < MIN_CATEGORY_NET_VOTES) return@mapNotNull null
-			// Log-scaled confidence weight in (0, 1.5], saturating smoothly so high-vote tropes beat
-			// weakly voted ones without letting one mega-popular series blow out the cosine norm.
-			val weight = (ln(1.0 + net) / ln(1.0 + CATEGORY_VOTE_SATURATION)).coerceIn(0.25, 1.5)
-			CatalogueTag(tag = tag, weight = weight, origin = PROVIDER)
-		}
-			.groupBy { it.tag }
-			.values
-			.map { group -> group.maxBy { it.weight } }
-			.sortedByDescending { it.weight }
-			.take(MAX_TAGS_PER_SERIES)
-
-	private fun parseCreators(entries: kotlinx.serialization.json.JsonArray?): List<CatalogueCreator> =
-		entries.orEmpty().flatMap { element ->
-			val obj = element.jsonObject
-			val role = obj.str("type")?.lowercase()?.takeIf { it == "author" || it == "artist" } ?: "author"
-			buildList {
-				obj["author_id"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }?.let { id ->
-					add(CatalogueCreator("mu:$id", role))
-				}
-				obj.str("name")?.let(CatalogueTags::creatorNameKey)?.let { nameKey ->
-					add(CatalogueCreator(nameKey, role))
-				}
-			}
-		}.distinct()
 
 	private fun parseRecommendations(
 		entries: kotlinx.serialization.json.JsonArray?,
@@ -218,8 +170,5 @@ class MangaUpdatesCatalogue(
 		const val CANDIDATE_LIMIT = 5
 		val ADULT_GENRES = setOf("adult", "hentai", "smut")
 		const val NON_ADULT_MATURE = "mature"
-		const val MIN_CATEGORY_NET_VOTES = 2
-		const val CATEGORY_VOTE_SATURATION = 30.0
-		const val MAX_TAGS_PER_SERIES = 60
 	}
 }
